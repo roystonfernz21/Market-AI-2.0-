@@ -1,6 +1,6 @@
 import React, { FormEvent, ReactNode, useEffect, useState } from 'react';
 import { apiFetch, apiUrl } from './engine/api';
-import { Activity, LogOut, ShieldCheck } from 'lucide-react';
+import { LogOut, ShieldCheck } from 'lucide-react';
 
 type User = { id: string; role: 'user' | 'admin' };
 
@@ -79,8 +79,8 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   return <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
     <div className="w-full max-w-md">
       <div className="mb-8 text-center">
-        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
-          <Activity size={27} />
+        <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-700 bg-slate-900/80 p-2">
+          <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="Bull versus bear trading logo" className="h-full w-full object-contain" />
         </div>
         <p className="text-xs font-bold uppercase tracking-[0.28em] text-cyan-400">MarketLab NSE</p>
         <h1 className="mt-2 text-3xl font-bold tracking-tight">Welcome back</h1>
