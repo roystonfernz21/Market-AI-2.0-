@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-labelledby="title">
+<title id="title">Bull versus bear trading emblem</title>
+<defs>
+  <linearGradient id="green" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#86efac"/><stop offset="1" stop-color="#16a34a"/></linearGradient>
+  <linearGradient id="red" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#fca5a5"/><stop offset="1" stop-color="#dc2626"/></linearGradient>
+</defs>
+<path d="M64 5 117 35v58l-53 30L11 93V35Z" fill="#0b1220" stroke="#334155" stroke-width="3"/>
+<path d="M64 16 64 111" stroke="#64748b" stroke-width="2" opacity=".7"/>
+<!-- Bull -->
+<path d="M17 48 8 34l20 5 8-10 7 15 12 7-4 19-12 10-16-5-8-13Z" fill="url(#green)" stroke="#bbf7d0" stroke-width="2" stroke-linejoin="round"/>
+<path d="m9 34-6-8 17 5M35 30l-1-11 11 13" fill="none" stroke="#86efac" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="m24 53 8 3-5 4" fill="none" stroke="#052e16" stroke-width="2" stroke-linecap="round"/>
+<!-- Bear -->
+<path d="M111 48 120 34l-20 5-8-10-7 15-12 7 4 19 12 10 16-5 8-13Z" fill="url(#red)" stroke="#fecaca" stroke-width="2" stroke-linejoin="round"/>
+<path d="m120 34 6-8-17 5M93 30l1-11-11 13" fill="none" stroke="#fca5a5" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="m104 53-8 3 5 4" fill="none" stroke="#450a0a" stroke-width="2" stroke-linecap="round"/>
+<path d="M43 91 54 80l8 7 10-13 8 7 12-17" fill="none" stroke="#e2e8f0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+<path d="m82 64 10 0-1 10" fill="none" stroke="#e2e8f0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
