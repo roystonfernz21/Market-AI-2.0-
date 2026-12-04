@@ -1256,7 +1256,7 @@ export default function App() {
           />
           <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0F172A] border-r border-[#1E293B] flex flex-col">
             <div className="h-14 px-5 flex items-center justify-between border-b border-[#1E293B]">
-              <span className="text-base font-bold text-white">MarketLab NSE</span>
+              <span className="text-base font-bold tracking-tight text-white">Market AI</span>
               <button
                 type="button"
                 aria-label="Close navigation menu"
