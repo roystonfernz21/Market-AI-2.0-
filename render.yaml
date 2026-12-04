@@ -12,5 +12,3 @@ services:
         value: production
       - key: CORS_ORIGINS
         value: https://roystonfernz21.github.io
-      - key: GEMINI_API_KEY
-        sync: false
