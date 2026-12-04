@@ -1,4 +1,4 @@
-import { apiUrl } from '../engine/api';
+import { apiFetch, apiUrl } from '../engine/api';
 import React, { useEffect, useMemo, useState } from 'react';
 import { CustomStrategyRuleSet } from '../engine/customStrategy';
 import {
@@ -128,7 +128,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
     let active = true;
     setLoadingHistory(true);
 
-    fetch(apiUrl(`/api/market/portfolio-history?years=${years}`), { signal: controller.signal })
+    apiFetch(apiUrl(`/api/market/portfolio-history?years=${years}`), { signal: controller.signal })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Portfolio fetch failed'))))
       .then((data: PortfolioHistoryResponse) => {
         if (!active) return;
