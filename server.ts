@@ -370,7 +370,7 @@ function seedQuotesFromOverview(payload: MarketOverviewPayload): void {
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const PORT = 3000;
+  const PORT = Number(process.env.PORT ?? 3000);
 
   // Real-time WebSocket stream attached to the same HTTP server on port 3000
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/market-stream' });
@@ -643,7 +643,38 @@ async function startServer() {
   });
 
   app.disable('x-powered-by');
+
+  // Allow the GitHub Pages frontend (and local development) to call this API.
+  const allowedOrigins = new Set(
+    (process.env.CORS_ORIGINS ?? 'https://roystonfernz21.github.io,http://localhost:5173')
+      .split(',')
+      .map((origin) => origin.trim())
+      .filter(Boolean)
+  );
+
+  app.use((req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin && allowedOrigins.has(origin)) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
+    }
+
+    if (req.method === 'OPTIONS') {
+      if (origin && !allowedOrigins.has(origin)) {
+        return res.sendStatus(403);
+      }
+      return res.sendStatus(204);
+    }
+
+    return next();
+  });
+
   app.use(express.json({ limit: '256kb' }));
+  app.get('/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'MarketLab API' });
+  });
 
   // Live NSE Market Overview (51 F&O instruments + sectoral indices)
   app.get('/api/market/overview', async (req, res) => {
