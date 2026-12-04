@@ -1135,10 +1135,12 @@ export default function App() {
     <div className="min-h-screen bg-[#0B111A] text-[#E2E8F0] flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-60 shrink-0 bg-[#0F172A] border-r border-[#1E293B] sticky top-0 h-screen">
-        <div className="h-14 px-5 flex items-center border-b border-[#1E293B]">
-          <span className="text-base font-bold tracking-tight text-white whitespace-nowrap">
-            MarketLab NSE
-          </span>
+        <div className="h-16 px-4 flex items-center gap-3 border-b border-[#1E293B]">
+          <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="" className="h-9 w-9 shrink-0" />
+          <div className="min-w-0">
+            <span className="block text-base font-bold tracking-tight text-white whitespace-nowrap">Market AI</span>
+            <span className="block text-[9px] font-semibold tracking-[0.2em] text-cyan-400">INTELLIGENT TRADING</span>
+          </div>
         </div>
 
         <nav aria-label="Primary sections" className="flex-1 p-3 space-y-1">
