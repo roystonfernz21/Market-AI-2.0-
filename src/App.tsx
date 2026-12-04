@@ -1,4 +1,4 @@
-import { apiUrl, marketWebSocketUrl } from './engine/api';
+import { apiFetch, apiUrl, marketWebSocketUrl } from './engine/api';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -302,7 +302,7 @@ export default function App() {
         else setLoading(true);
         setErrorMsg(null);
 
-        const res = await fetch(apiUrl(`/api/market/overview${force ? '?refresh=1' : ''}`));
+        const res = await apiFetch(apiUrl(`/api/market/overview${force ? '?refresh=1' : ''}`));
         if (!res.ok) {
           if (res.status === 404) {
             // Static-only host (e.g. Netlify without Node server.ts): load deterministic client universe cleanly
@@ -729,7 +729,7 @@ export default function App() {
     let active = true;
     setActiveHourlyCandles(null);
 
-    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m`),
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('1H fetch failed'))))
@@ -755,7 +755,7 @@ export default function App() {
     let active = true;
     setLoadingNews(true);
 
-    fetch(apiUrl(`/api/market/news?symbol=${encodeURIComponent(baseActiveSignal.symbol)}`), {
+    apiFetch(apiUrl(`/api/market/news?symbol=${encodeURIComponent(baseActiveSignal.symbol)}`), {
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('News fetch failed'))))
@@ -801,7 +801,7 @@ export default function App() {
     let active = true;
     setLoadingChartTf(true);
 
-    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}`),
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Candle fetch failed'))))
