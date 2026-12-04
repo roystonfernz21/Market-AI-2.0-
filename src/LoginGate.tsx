@@ -1,6 +1,6 @@
 import React, { FormEvent, ReactNode, useEffect, useState } from 'react';
 import { apiFetch, apiUrl } from './engine/api';
-import { LogOut, ShieldCheck } from 'lucide-react';
+import { Activity, LogOut, ShieldCheck } from 'lucide-react';
 
 type User = { id: string; role: 'user' | 'admin' };
 
@@ -79,10 +79,12 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   return <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
     <div className="w-full max-w-md">
       <div className="mb-8 text-center">
-        <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI logo" className="mx-auto mb-4 h-20 w-20 drop-shadow-[0_0_24px_rgba(14,165,233,0.18)]" />
-        <p className="text-xs font-bold uppercase tracking-[0.32em] text-cyan-400">MARKET AI</p>
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-cyan-500/30 bg-cyan-500/10 text-cyan-300">
+          <Activity size={27} />
+        </div>
+        <p className="text-xs font-bold uppercase tracking-[0.28em] text-cyan-400">MarketLab NSE</p>
         <h1 className="mt-2 text-3xl font-bold tracking-tight">Welcome back</h1>
-        <p className="mt-2 text-sm text-slate-400">Your intelligent trading workspace.</p>
+        <p className="mt-2 text-sm text-slate-400">Sign in to open your private trading workspace.</p>
       </div>
       <form onSubmit={submit} className="rounded-2xl border border-slate-800 bg-[#0D1420] p-6 shadow-2xl">
         <div className="mb-5 flex items-center gap-2 text-sm font-semibold text-slate-200">
@@ -94,11 +96,10 @@ export default function LoginGate({ children }: { children: ReactNode }) {
         <input autoComplete="current-password" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" required className="w-full rounded-lg border border-slate-700 bg-[#080E17] px-3 py-3 text-sm text-white outline-none focus:border-cyan-500" />
         {error && <p role="alert" className="mt-3 rounded-lg border border-red-900 bg-red-950/40 px-3 py-2 text-xs text-red-300">{error}</p>}
         <button disabled={busy} className="mt-6 w-full rounded-lg bg-cyan-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-cyan-500 disabled:cursor-wait disabled:opacity-60">
-          {busy ? 'Signing in…' : 'Sign in to Market AI'}
+          {busy ? 'Signing in…' : 'Sign in to MarketLab'}
         </button>
         <p className="mt-4 text-center text-[11px] leading-relaxed text-slate-500">Authorized users only. Each account has a separate saved workspace on this browser.</p>
       </form>
-      <p className="mt-6 text-center text-[10px] tracking-[0.2em] text-slate-600">MARKET INTELLIGENCE · POWERED BY AI</p>
     </div>
   </main>;
 }
