@@ -1136,7 +1136,7 @@ export default function App() {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-60 shrink-0 bg-[#0F172A] border-r border-[#1E293B] sticky top-0 h-screen">
         <div className="h-16 px-3 flex items-center border-b border-[#1E293B]">
-          <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="Market Labs AI Trading Terminal" className="w-full max-w-[210px] h-auto object-contain" />
+          <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI Trading Intelligence" className="w-full max-w-[210px] h-auto object-contain" />
         </div>
 
         <nav aria-label="Primary sections" className="flex-1 p-3 space-y-1">
@@ -1252,7 +1252,7 @@ export default function App() {
           />
           <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0F172A] border-r border-[#1E293B] flex flex-col">
             <div className="h-16 px-3 flex items-center justify-between border-b border-[#1E293B]">
-              <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="Market Labs AI Trading Terminal" className="w-full max-w-[210px] h-auto object-contain" />
+              <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI Trading Intelligence" className="w-full max-w-[210px] h-auto object-contain" />
               <button
                 type="button"
                 aria-label="Close navigation menu"
