@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/Market-AI-2.0-',
+    
     plugins: [
       react(),
       tailwindcss(),
