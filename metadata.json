@@ -1,5 +1,5 @@
 {
-  "name": " MarketLab NSE Terminal 2.0 ",
+  "name": " Market AI NSE Trading Terminal ",
   "description": "Live NSE F\u0026O swing trading and Nifty options dashboard featuring sector rotation, order blocks, RSI divergence, volume profile analysis, backtesting, risk management, and execution logging.",
   "requestFramePermissions": [],
   "majorCapabilities": [
