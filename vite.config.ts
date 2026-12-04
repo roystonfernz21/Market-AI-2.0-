@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: '/Market-AI-2.0-',
+    base: process.env.GITHUB_PAGES === 'true' ? '/Market-AI-2.0-/' : '/',
     
     plugins: [
       react(),
