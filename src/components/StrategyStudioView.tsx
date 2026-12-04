@@ -1,3 +1,4 @@
+import { apiUrl } from '../engine/api';
 import React, { useMemo, useState } from 'react';
 import {
   Check,
@@ -111,7 +112,7 @@ export const StrategyStudioView: React.FC<StrategyStudioViewProps> = ({
     setTeachError(null);
 
     try {
-      const res = await fetch('/api/strategy/teach', {
+      const res = await fetch(apiUrl('/api/strategy/teach'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
