@@ -1,3 +1,4 @@
+import { apiUrl, marketWebSocketUrl } from './engine/api';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -301,7 +302,7 @@ export default function App() {
         else setLoading(true);
         setErrorMsg(null);
 
-        const res = await fetch(`/api/market/overview${force ? '?refresh=1' : ''}`);
+        const res = await fetch(apiUrl(`/api/market/overview${force ? '?refresh=1' : ''}`));
         if (!res.ok) {
           if (res.status === 404) {
             // Static-only host (e.g. Netlify without Node server.ts): load deterministic client universe cleanly
@@ -419,8 +420,7 @@ export default function App() {
 
     const connect = () => {
       if (cancelled) return;
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${protocol}//${window.location.host}/ws/market-stream`;
+      const url = marketWebSocketUrl();
 
       try {
         const ws = new WebSocket(url);
@@ -729,8 +729,7 @@ export default function App() {
     let active = true;
     setActiveHourlyCandles(null);
 
-    fetch(
-      `/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m`,
+    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('1H fetch failed'))))
@@ -756,7 +755,7 @@ export default function App() {
     let active = true;
     setLoadingNews(true);
 
-    fetch(`/api/market/news?symbol=${encodeURIComponent(baseActiveSignal.symbol)}`, {
+    fetch(apiUrl(`/api/market/news?symbol=${encodeURIComponent(baseActiveSignal.symbol)}`), {
       signal: controller.signal,
     })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('News fetch failed'))))
@@ -802,8 +801,7 @@ export default function App() {
     let active = true;
     setLoadingChartTf(true);
 
-    fetch(
-      `/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}`,
+    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Candle fetch failed'))))
