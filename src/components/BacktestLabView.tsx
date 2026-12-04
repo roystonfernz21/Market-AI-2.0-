@@ -1,3 +1,4 @@
+import { apiUrl } from '../engine/api';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlphaScannerConfig,
@@ -187,8 +188,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
     let active = true;
     setHourlyCandles(null);
 
-    fetch(
-      `/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=60m`,
+    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=60m`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('1H fetch failed'))))
@@ -226,8 +226,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
     let active = true;
     setLoadingTf(true);
 
-    fetch(
-      `/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=${INTERVAL_MAP[timeframe]}`,
+    fetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=${INTERVAL_MAP[timeframe]}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Candle fetch failed'))))
