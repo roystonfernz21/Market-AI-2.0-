@@ -1,4 +1,5 @@
 import http from 'http';
+import { createHmac, timingSafeEqual } from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -367,13 +368,62 @@ function seedQuotesFromOverview(payload: MarketOverviewPayload): void {
   }
 }
 
+
+type MarketLabUser = { id: string; role: 'user' | 'admin' };
+
+function createSessionToken(user: MarketLabUser): string {
+  const secret = process.env.SESSION_SECRET;
+  if (!secret) throw new Error('SESSION_SECRET is not configured');
+  const payload = Buffer.from(JSON.stringify({
+    ...user,
+    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
+  })).toString('base64url');
+  const signature = createHmac('sha256', secret).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+function verifySessionToken(token: string): MarketLabUser | null {
+  try {
+    const secret = process.env.SESSION_SECRET;
+    if (!secret) return null;
+    const [payload, signature] = token.split('.');
+    if (!payload || !signature) return null;
+    const expected = createHmac('sha256', secret).update(payload).digest();
+    const actual = Buffer.from(signature, 'base64url');
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+    const decoded = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+    if (!decoded.id || !['user', 'admin'].includes(decoded.role) || decoded.exp < Math.floor(Date.now() / 1000)) return null;
+    return { id: decoded.id, role: decoded.role };
+  } catch {
+    return null;
+  }
+}
+
+function securePasswordMatch(provided: string, expected: string | undefined): boolean {
+  if (!expected) return false;
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
   const PORT = Number(process.env.PORT ?? 3000);
 
   // Real-time WebSocket stream attached to the same HTTP server on port 3000
-  const wss = new WebSocketServer({ server: httpServer, path: '/ws/market-stream' });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: '/ws/market-stream',
+    verifyClient: (info, done) => {
+      const requestUrl = new URL(info.req.url ?? '/', 'http://localhost');
+      const token = requestUrl.searchParams.get('token') ?? '';
+      const user = verifySessionToken(token);
+      if (!user) return done(false, 401, 'Authentication required');
+      (info.req as typeof info.req & { marketLabUser?: MarketLabUser }).marketLabUser = user;
+      done(true);
+    },
+  });
   const clientFocusMap = new Map<WebSocket, string>();
 
   let upstreamWs: WebSocket | null = null;
@@ -672,6 +722,47 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '256kb' }));
+
+  app.post('/api/auth/login', (req, res) => {
+    const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const accounts = [
+      { id: 'Lenofs56@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER1_PASSWORD' },
+      { id: 'Roystonfernandes21@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER2_PASSWORD' },
+      { id: 'Admin', role: 'admin' as const, env: 'MARKETLAB_ADMIN_PASSWORD' },
+    ];
+    const account = accounts.find((entry) => entry.id.toLowerCase() === id.toLowerCase());
+    if (!account || !securePasswordMatch(password, process.env[account.env])) {
+      res.status(401).json({ error: 'Invalid ID or password.' });
+      return;
+    }
+    try {
+      const user = { id: account.id, role: account.role };
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ token: createSessionToken(user), user });
+    } catch {
+      res.status(503).json({ error: 'Authentication is not configured on the server.' });
+    }
+  });
+
+  app.use('/api', (req, res, next) => {
+    if (req.path === '/auth/login') return next();
+    const header = req.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+    const user = verifySessionToken(token);
+    if (!user) {
+      res.status(401).json({ error: 'Authentication required. Please sign in again.' });
+      return;
+    }
+    (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser = user;
+    next();
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+    res.json({ user });
+  });
+
   app.get('/health', (_req, res) => {
     res.json({ status: 'ok', service: 'MarketLab API' });
   });
