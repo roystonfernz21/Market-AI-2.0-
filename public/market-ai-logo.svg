@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 220" role="img" aria-labelledby="title desc">
+  <title id="title">Market AI</title><desc id="desc">Market AI logo: a silver and cyan market monogram with an ascending arrow.</desc>
+  <defs>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F8FAFC"/><stop offset=".48" stop-color="#CBD5E1"/><stop offset="1" stop-color="#64748B"/></linearGradient>
+    <linearGradient id="cyan" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#0891B2"/><stop offset="1" stop-color="#67E8F9"/></linearGradient>
+    <filter id="glow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="5" result="blur"/><feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <g transform="translate(18 16)">
+    <path d="M18 150V40h23l42 59 42-59h23v110h-25V79l-40 55-40-55v71z" fill="url(#metal)"/>
+    <path d="M151 149V93h24v56zM185 149V69h24v80zM219 149V43h24v106z" fill="url(#cyan)" opacity=".92"/>
+    <path d="M153 112 191 78 220 51 257 22" fill="none" stroke="#67E8F9" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" filter="url(#glow)"/>
+    <path d="m239 22 18 0-2 18" fill="none" stroke="#67E8F9" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M14 174H270" stroke="#1E3A4D" stroke-width="2"/>
+  </g>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="310" y="112" fill="#F8FAFC" font-size="68" font-weight="700" letter-spacing="1">MARKET</text>
+    <text x="310" y="174" fill="url(#cyan)" font-size="58" font-weight="700" letter-spacing="4">AI</text>
+    <text x="415" y="171" fill="#94A3B8" font-size="17" font-weight="600" letter-spacing="4">TRADING INTELLIGENCE</text>
+  </g>
+</svg>
