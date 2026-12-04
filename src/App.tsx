@@ -1135,10 +1135,9 @@ export default function App() {
     <div className="min-h-screen bg-[#0B111A] text-[#E2E8F0] flex">
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:flex-col w-60 shrink-0 bg-[#0F172A] border-r border-[#1E293B] sticky top-0 h-screen">
-        <div className="h-14 px-5 flex items-center border-b border-[#1E293B]">
-          <span className="text-base font-bold tracking-tight text-white whitespace-nowrap">
-            MarketLab NSE
-          </span>
+        <div className="h-14 px-4 flex items-center gap-2 border-b border-[#1E293B]">
+          <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="" className="h-8 w-8 shrink-0 object-contain" />
+          <span className="text-base font-bold tracking-tight text-white whitespace-nowrap">MarketLab NSE</span>
         </div>
 
         <nav aria-label="Primary sections" className="flex-1 p-3 space-y-1">
@@ -1253,8 +1252,8 @@ export default function App() {
             onClick={() => setMobileNavOpen(false)}
           />
           <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0F172A] border-r border-[#1E293B] flex flex-col">
-            <div className="h-14 px-5 flex items-center justify-between border-b border-[#1E293B]">
-              <span className="text-base font-bold text-white">MarketLab NSE</span>
+            <div className="h-14 px-4 flex items-center justify-between border-b border-[#1E293B]">
+              <div className="flex items-center gap-2"><img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="" className="h-8 w-8 object-contain" /><span className="text-base font-bold text-white">MarketLab NSE</span></div>
               <button
                 type="button"
                 aria-label="Close navigation menu"
