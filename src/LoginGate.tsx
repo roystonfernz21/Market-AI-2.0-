@@ -79,10 +79,9 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   return <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
     <div className="w-full max-w-md">
       <div className="mb-8 text-center">
-        <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl border border-slate-700 bg-slate-900/80 p-2">
-          <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="Bull versus bear trading logo" className="h-full w-full object-contain" />
+        <div className="mx-auto mb-5 w-full max-w-[440px]">
+          <img src="/Market-AI-2.0-/market-ai-bull-bear.svg" alt="Market Labs AI Trading Terminal" className="w-full h-auto object-contain" />
         </div>
-        <p className="text-xs font-bold uppercase tracking-[0.28em] text-cyan-400">MarketLab NSE</p>
         <h1 className="mt-2 text-3xl font-bold tracking-tight">Welcome back</h1>
         <p className="mt-2 text-sm text-slate-400">Sign in to open your private trading workspace.</p>
       </div>
@@ -96,7 +95,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
         <input autoComplete="current-password" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" required className="w-full rounded-lg border border-slate-700 bg-[#080E17] px-3 py-3 text-sm text-white outline-none focus:border-cyan-500" />
         {error && <p role="alert" className="mt-3 rounded-lg border border-red-900 bg-red-950/40 px-3 py-2 text-xs text-red-300">{error}</p>}
         <button disabled={busy} className="mt-6 w-full rounded-lg bg-cyan-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-cyan-500 disabled:cursor-wait disabled:opacity-60">
-          {busy ? 'Signing in…' : 'Sign in to MarketLab'}
+          {busy ? 'Signing in…' : 'Sign in to Market Labs'}
         </button>
         <p className="mt-4 text-center text-[11px] leading-relaxed text-slate-500">Authorized users only. Each account has a separate saved workspace on this browser.</p>
       </form>
