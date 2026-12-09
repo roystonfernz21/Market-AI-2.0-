@@ -145,6 +145,9 @@ test('mergeRrgSeriesWithBridge preserves 16+ live sectors even if /api/market/rr
   assert.ok(ds.entities.some((e) => e.id === 'AUTO'));
   assert.ok(ds.entities.some((e) => e.id === 'COMMODITIES'));
   assert.ok(ds.entities.some((e) => e.id === 'PVT_BANK'));
+  assert.strictEqual(bridged.FINNIFTY, overview.sectorBenchmarks.Financials);
+  assert.strictEqual(bridged.METAL, overview.sectorBenchmarks.Metals);
+  assert.strictEqual(bridged.INFRA, overview.sectorBenchmarks['Infra & Telecom']);
 });
 
 test('buildCompositeBarsFromReturnChain avoids single-day constituent dropout jumps', () => {

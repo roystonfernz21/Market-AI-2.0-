@@ -412,9 +412,12 @@ export default function App() {
       const res = await apiFetch(
         apiUrl(forceRefresh ? '/api/market/nse-universe?refresh=1' : '/api/market/nse-universe')
       );
-      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) return;
       const payload = (await res.json()) as NseFullUniversePayload;
-      setFullNseUniverse(payload);
+      if (Array.isArray(payload?.securities)) {
+        setFullNseUniverse(payload);
+      }
     } catch {
       // Keep previous universe snapshot if offline
     } finally {
@@ -428,9 +431,12 @@ export default function App() {
       const res = await apiFetch(
         apiUrl(forceRefresh ? '/api/market/rrg-sectors?refresh=1' : '/api/market/rrg-sectors')
       );
-      if (!res.ok) return;
+      const contentType = res.headers.get('content-type') ?? '';
+      if (!res.ok || !contentType.includes('application/json')) return;
       const payload = (await res.json()) as RrgSectorsApiPayload;
-      setRrgSectorsPayload(payload);
+      if (payload?.series && Object.keys(payload.series).length > 0) {
+        setRrgSectorsPayload(payload);
+      }
     } catch {
       // Keep previous RRG snapshot if transient failure
     } finally {

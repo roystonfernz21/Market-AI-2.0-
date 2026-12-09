@@ -367,9 +367,9 @@ const OVERVIEW_TO_RRG_SECTOR_MAP: Partial<Record<RrgSectorId, string>> = {
   PHARMA: 'Pharma',
   FMCG: 'FMCG',
   ENERGY: 'Energy',
-  METAL: 'Metal',
-  INFRA: 'Infra',
-  FINNIFTY: 'Finance',
+  METAL: 'Metals',
+  INFRA: 'Infra & Telecom',
+  FINNIFTY: 'Financials',
 };
 
 async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsApiPayload> {
@@ -1828,6 +1828,10 @@ async function startServer() {
       const msg = err instanceof Error ? err.message : 'Unable to reach Gemini API.';
       res.status(502).json({ error: msg });
     }
+  });
+
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
   if (process.env.NODE_ENV !== 'production') {

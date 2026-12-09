@@ -690,15 +690,15 @@ export function buildCompositeBarsFromReturnChain(
 
 const OVERVIEW_SECTOR_BENCHMARK_BRIDGE: Partial<Record<RrgSectorId, string>> = {
   BANKNIFTY: 'Banking',
-  FINNIFTY: 'Finance',
+  FINNIFTY: 'Financials',
   AUTO: 'Auto',
   IT: 'IT',
   PHARMA: 'Pharma',
   HEALTHCARE: 'Pharma',
   FMCG: 'FMCG',
   ENERGY: 'Energy',
-  METAL: 'Metal',
-  INFRA: 'Infra',
+  METAL: 'Metals',
+  INFRA: 'Infra & Telecom',
 };
 
 /**

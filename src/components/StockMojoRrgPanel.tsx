@@ -136,7 +136,12 @@ export const StockMojoRrgPanel: React.FC<StockMojoRrgPanelProps> = ({
     setLoadingConstituents(true);
 
     apiFetch(apiUrl(`/api/market/rrg-constituents?indexId=${encodeURIComponent(scope)}`))
-      .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Failed constituent fetch'))))
+      .then((res) => {
+        const ct = res.headers.get('content-type') ?? '';
+        return res.ok && ct.includes('application/json')
+          ? res.json()
+          : Promise.reject(new Error('Failed constituent fetch'));
+      })
       .then((payload: RrgConstituentsApiPayload) => {
         if (!cancelled && payload?.constituents) {
           setConstituentCache((prev) => ({ ...prev, [scope]: payload }));
