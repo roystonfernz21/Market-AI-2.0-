@@ -1,40 +1,70 @@
-import React, { FormEvent, ReactNode, useEffect, useState } from 'react';
-import { apiFetch, apiUrl } from './engine/api';
-import { LogOut, ShieldCheck } from 'lucide-react';
+import React, {
+  FormEvent,
+  ReactNode,
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useState,
+} from 'react';
+import { LockKeyhole, ShieldCheck } from 'lucide-react';
+import { apiUrl, clearAuthSession, setAuthSession } from './engine/api';
 
-type User = { id: string; role: 'user' | 'admin' };
+export type AuthUser = { id: string; role: 'user' | 'admin' };
+
+interface AuthContextValue {
+  user: AuthUser | null;
+  logout: () => void;
+}
+
+const AuthContext = createContext<AuthContextValue>({
+  user: null,
+  logout: () => {},
+});
+
+export function useAuth(): AuthContextValue {
+  return useContext(AuthContext);
+}
+
+const LOGO_URL = `${import.meta.env.BASE_URL}market-ai-logo.svg`;
 
 export default function LoginGate({ children }: { children: ReactNode }) {
-  const [user, setUser] = useState<User | null>(() => {
-    try {
-      const raw = sessionStorage.getItem('marketlab_auth_user');
-      return raw ? JSON.parse(raw) as User : null;
-    } catch { return null; }
-  });
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [checkingStatus, setCheckingStatus] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+
+  // Login form state
   const [id, setId] = useState('');
   const [password, setPassword] = useState('');
+
+  // First-run setup state (only shown when server env passwords are not yet configured)
+  const [adminPassword, setAdminPassword] = useState('');
+  const [user1Password, setUser1Password] = useState('');
+  const [user2Password, setUser2Password] = useState('');
+
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    if (!user || !sessionStorage.getItem('marketlab_auth_token')) return;
-    let cancelled = false;
-    apiFetch(apiUrl('/api/auth/me')).then(async (r) => {
-      if (!r.ok) throw new Error('Session expired');
-      const data = await r.json();
-      if (!cancelled) setUser(data.user as User);
-    }).catch(() => {
-      if (!cancelled) {
-        sessionStorage.removeItem('marketlab_auth_token');
-        sessionStorage.removeItem('marketlab_auth_user');
-        sessionStorage.removeItem('marketlab_active_user');
-        setUser(null);
+  const checkStatus = useCallback(async () => {
+    setCheckingStatus(true);
+    try {
+      const res = await fetch(apiUrl('/api/auth/status'));
+      if (res.ok) {
+        const data = (await res.json()) as { needsSetup?: boolean };
+        setNeedsSetup(Boolean(data.needsSetup));
       }
-    });
-    return () => { cancelled = true; };
+    } catch {
+      setNeedsSetup(false);
+    } finally {
+      setCheckingStatus(false);
+    }
   }, []);
 
-  async function submit(event: FormEvent) {
+  useEffect(() => {
+    void checkStatus();
+  }, [checkStatus]);
+
+  async function handleLogin(event: FormEvent) {
     event.preventDefault();
     setError('');
     setBusy(true);
@@ -46,10 +76,9 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error ?? 'Unable to sign in.');
-      sessionStorage.setItem('marketlab_auth_token', data.token);
-      sessionStorage.setItem('marketlab_auth_user', JSON.stringify(data.user));
-      sessionStorage.setItem('marketlab_active_user', data.user.id);
-      setUser(data.user as User);
+      const nextUser = data.user as AuthUser;
+      setAuthSession(data.token as string, nextUser.id);
+      setUser(nextUser);
       setPassword('');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to sign in.');
@@ -58,47 +87,219 @@ export default function LoginGate({ children }: { children: ReactNode }) {
     }
   }
 
-  function logout() {
-    sessionStorage.removeItem('marketlab_auth_token');
-    sessionStorage.removeItem('marketlab_auth_user');
-    sessionStorage.removeItem('marketlab_active_user');
+  async function handleFirstRunSetup(event: FormEvent) {
+    event.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const response = await fetch(apiUrl('/api/auth/setup'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adminPassword,
+          user1Password: user1Password.trim() || undefined,
+          user2Password: user2Password.trim() || undefined,
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error ?? 'Unable to complete workspace setup.');
+      const nextUser = data.user as AuthUser;
+      setAuthSession(data.token as string, nextUser.id);
+      setNeedsSetup(false);
+      setUser(nextUser);
+      setAdminPassword('');
+      setUser1Password('');
+      setUser2Password('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to complete workspace setup.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const logout = useCallback(() => {
+    clearAuthSession();
     setUser(null);
     setPassword('');
     setId('');
-  }
+    setError('');
+  }, []);
 
   if (user) {
-    return <>
-      {children}
-      <button onClick={logout} title="Sign out" className="fixed right-4 top-3 z-[1000] inline-flex items-center gap-2 rounded-md border border-slate-700 bg-slate-950/95 px-3 py-2 text-xs font-semibold text-slate-200 shadow-lg hover:border-cyan-500 hover:text-white">
-        <LogOut size={14} /> Sign out · {user.role === 'admin' ? 'Admin' : user.id.split('@')[0]}
-      </button>
-    </>;
+    return (
+      <AuthContext.Provider value={{ user, logout }}>
+        {React.isValidElement(children)
+          ? React.cloneElement(children, { key: user.id })
+          : children}
+      </AuthContext.Provider>
+    );
   }
 
-  return <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
-    <div className="w-full max-w-md">
-      <div className="mb-8 text-center">
-        <div className="mx-auto mb-5 w-full max-w-[440px]">
-          <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI Trading Intelligence" className="w-full h-auto object-contain" />
+  return (
+    <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
+      <div className="w-full max-w-md">
+        <div className="mb-7 text-center">
+          <div className="mx-auto mb-5 w-full max-w-[340px]">
+            <img
+              src={LOGO_URL}
+              alt="Market AI Trading Intelligence"
+              referrerPolicy="no-referrer"
+              className="w-full h-auto object-contain"
+            />
+          </div>
+          <h1 className="text-2xl font-bold tracking-tight">
+            {needsSetup ? 'Initialize Workspace Access' : 'Welcome back'}
+          </h1>
+          <p className="mt-1.5 text-sm text-[#94A3B8]">
+            {needsSetup
+              ? 'Set initial passwords for this session. Each account keeps its own isolated saved data.'
+              : 'Sign in to open your private NSE F&O trading workspace.'}
+          </p>
         </div>
-        <h1 className="mt-2 text-3xl font-bold tracking-tight">Welcome back</h1>
-        <p className="mt-2 text-sm text-slate-400">Sign in to open your private trading workspace.</p>
+
+        {checkingStatus ? (
+          <div className="rounded-xl border border-[#1E293B] bg-[#0F172A] p-6 text-center text-xs text-[#94A3B8]">
+            Checking workspace authentication status...
+          </div>
+        ) : needsSetup ? (
+          <form
+            onSubmit={handleFirstRunSetup}
+            className="rounded-xl border border-[#1E293B] bg-[#0F172A] p-6 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <LockKeyhole className="w-4 h-4 text-[#38BDF8]" />
+              <span>First-Run Account Credentials</span>
+            </div>
+
+            <div>
+              <label htmlFor="setup-admin-pw" className="mb-1.5 block text-xs font-medium text-[#CBD5E1]">
+                Admin Password <span className="text-[#38BDF8]">(ID: Admin · required)</span>
+              </label>
+              <input
+                id="setup-admin-pw"
+                type="password"
+                minLength={6}
+                required
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
+                placeholder="At least 6 characters"
+                className="w-full rounded-md border border-[#334155] bg-[#080E17] px-3 py-2.5 text-sm text-white outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-u1-pw" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+                Lenofs56@gmail.com Password <span className="text-[#64748B]">(optional)</span>
+              </label>
+              <input
+                id="setup-u1-pw"
+                type="password"
+                minLength={6}
+                value={user1Password}
+                onChange={(e) => setUser1Password(e.target.value)}
+                placeholder="Optional initial password"
+                className="w-full rounded-md border border-[#1E293B] bg-[#080E17] px-3 py-2.5 text-sm text-white outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+
+            <div>
+              <label htmlFor="setup-u2-pw" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+                Roystonfernandes21@gmail.com Password <span className="text-[#64748B]">(optional)</span>
+              </label>
+              <input
+                id="setup-u2-pw"
+                type="password"
+                minLength={6}
+                value={user2Password}
+                onChange={(e) => setUser2Password(e.target.value)}
+                placeholder="Optional initial password"
+                className="w-full rounded-md border border-[#1E293B] bg-[#080E17] px-3 py-2.5 text-sm text-white outline-none focus:border-[#38BDF8]"
+              />
+            </div>
+
+            {error && (
+              <p
+                role="alert"
+                className="rounded-md border border-[#7F1D1D] bg-[#7F1D1D]/30 px-3 py-2 text-xs text-[#FCA5A5]"
+              >
+                {error}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="w-full rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] px-4 py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60"
+            >
+              {busy ? 'Initializing…' : 'Set Passwords & Enter as Admin'}
+            </button>
+
+            <p className="text-[11px] leading-relaxed text-[#64748B] text-center">
+              For persistent deployments, configure MARKETLAB_ADMIN_PASSWORD, MARKETLAB_USER1_PASSWORD,
+              and MARKETLAB_USER2_PASSWORD in Settings &rarr; Secrets.
+            </p>
+          </form>
+        ) : (
+          <form
+            onSubmit={handleLogin}
+            className="rounded-xl border border-[#1E293B] bg-[#0F172A] p-6 shadow-2xl"
+          >
+            <div className="mb-5 flex items-center gap-2 text-sm font-semibold text-white">
+              <ShieldCheck className="w-4 h-4 text-[#38BDF8]" />
+              <span>Secure Account Login</span>
+            </div>
+
+            <label htmlFor="login-user-id" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+              User ID
+            </label>
+            <input
+              id="login-user-id"
+              autoComplete="username"
+              value={id}
+              onChange={(e) => setId(e.target.value)}
+              placeholder="Email or Admin"
+              required
+              className="mb-4 w-full rounded-md border border-[#334155] bg-[#080E17] px-3 py-2.5 text-sm text-white outline-none focus:border-[#38BDF8]"
+            />
+
+            <label htmlFor="login-password" className="mb-1.5 block text-xs font-medium text-[#94A3B8]">
+              Password
+            </label>
+            <input
+              id="login-password"
+              autoComplete="current-password"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Enter your password"
+              required
+              className="w-full rounded-md border border-[#334155] bg-[#080E17] px-3 py-2.5 text-sm text-white outline-none focus:border-[#38BDF8]"
+            />
+
+            {error && (
+              <p
+                role="alert"
+                className="mt-3 rounded-md border border-[#7F1D1D] bg-[#7F1D1D]/30 px-3 py-2 text-xs text-[#FCA5A5]"
+              >
+                {error}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={busy}
+              className="mt-5 w-full rounded-md bg-[#2563EB] hover:bg-[#1D4ED8] px-4 py-2.5 text-sm font-semibold text-white transition-colors disabled:opacity-60"
+            >
+              {busy ? 'Signing in…' : 'Sign in to Market AI'}
+            </button>
+
+            <p className="mt-4 text-center text-[11px] leading-relaxed text-[#64748B]">
+              Authorized accounts only (Admin, Lenofs56@gmail.com, Roystonfernandes21@gmail.com).
+              Each account stores separate saved strategies and trade logs.
+            </p>
+          </form>
+        )}
       </div>
-      <form onSubmit={submit} className="rounded-2xl border border-slate-800 bg-[#0D1420] p-6 shadow-2xl">
-        <div className="mb-5 flex items-center gap-2 text-sm font-semibold text-slate-200">
-          <ShieldCheck size={17} className="text-cyan-400" /> Secure account login
-        </div>
-        <label className="mb-2 block text-xs font-medium text-slate-400">User ID</label>
-        <input autoComplete="username" value={id} onChange={e => setId(e.target.value)} placeholder="Email or Admin" required className="mb-4 w-full rounded-lg border border-slate-700 bg-[#080E17] px-3 py-3 text-sm text-white outline-none focus:border-cyan-500" />
-        <label className="mb-2 block text-xs font-medium text-slate-400">Password</label>
-        <input autoComplete="current-password" type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Enter your password" required className="w-full rounded-lg border border-slate-700 bg-[#080E17] px-3 py-3 text-sm text-white outline-none focus:border-cyan-500" />
-        {error && <p role="alert" className="mt-3 rounded-lg border border-red-900 bg-red-950/40 px-3 py-2 text-xs text-red-300">{error}</p>}
-        <button disabled={busy} className="mt-6 w-full rounded-lg bg-cyan-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-cyan-500 disabled:cursor-wait disabled:opacity-60">
-          {busy ? 'Signing in…' : 'Sign in to Market AI'}
-        </button>
-        <p className="mt-4 text-center text-[11px] leading-relaxed text-slate-500">Authorized users only. Each account has a separate saved workspace on this browser.</p>
-      </form>
-    </div>
-  </main>;
+    </main>
+  );
 }

@@ -257,8 +257,18 @@ test('Scanner ranking assigns unique 1..N ranks sorted by 5-pillar rankScore and
 });
 
 test('Sector Rotation classifies outperforming sector as LEADING', () => {
-  const nifty = createDeterministicSeries(70, 24000, 0.0002, 0.006);
-  const sector = createDeterministicSeries(70, 50000, 0.0045, 0.006);
+  const nifty = createDeterministicSeries(70, 24000, 0.0002, 0.003);
+  const sector = createDeterministicSeries(70, 50000, 0.001, 0.003).map((bar, idx) => {
+    if (idx < 45) return bar;
+    const accel = 1 + (idx - 44) * 0.0045;
+    return {
+      ...bar,
+      open: Number((bar.open * accel).toFixed(2)),
+      high: Number((bar.high * accel).toFixed(2)),
+      low: Number((bar.low * accel).toFixed(2)),
+      close: Number((bar.close * accel).toFixed(2)),
+    };
+  });
   const metric = calculateSectorRotation('Banking', '^NSEBANK', sector, nifty, 'ICICIBANK', 4);
 
   assert.equal(metric.quadrant, 'LEADING');

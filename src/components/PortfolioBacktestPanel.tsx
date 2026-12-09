@@ -1,11 +1,14 @@
 import { apiFetch, apiUrl } from '../engine/api';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomStrategyRuleSet } from '../engine/customStrategy';
 import {
+  DailyPortfolioAction,
   PortfolioBacktestConfig,
+  PortfolioTrade,
   runMultiYearPortfolioBacktest,
 } from '../engine/portfolioBacktest';
 import { OhlcBar, OptionExecutionMode, TradeMode } from '../engine/types';
+import { PortfolioTradeInspectorModal } from './PortfolioTradeInspectorModal';
 
 interface PortfolioBacktestPanelProps {
   tradeMode: TradeMode;
@@ -89,6 +92,8 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
   const [requireNiftyAlignment, setRequireNiftyAlignment] = useState(false);
   const [requireSectorAlignment, setRequireSectorAlignment] = useState(false);
   const [ledgerTab, setLedgerTab] = useState<'DAILY' | 'TRADES'>('DAILY');
+  const [inspectedTradeId, setInspectedTradeId] = useState<string | null>(null);
+  const inspectorAnchorRef = useRef<HTMLDivElement | null>(null);
 
   const budgetInr = sharedCapital ?? localBudgetInr;
   const setBudgetInr = (v: number) => {
@@ -198,6 +203,34 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
       : optionExecutionMode === 'SELL'
         ? 'Option Selling'
         : 'Option Buy + Sell';
+
+  const allInspectableTrades = useMemo(
+    () => [...result.trades, ...(result.openPositionsSnapshot ?? [])],
+    [result.trades, result.openPositionsSnapshot]
+  );
+
+  const inspectedTrade: PortfolioTrade | null = useMemo(() => {
+    if (!inspectedTradeId) return null;
+    return allInspectableTrades.find((t) => t.id === inspectedTradeId) ?? null;
+  }, [inspectedTradeId, allInspectableTrades]);
+
+  const openInspectorForTradeId = (tradeId: string) => {
+    setInspectedTradeId(tradeId);
+    requestAnimationFrame(() => {
+      inspectorAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    });
+  };
+
+  const openInspectorForDailyAction = (act: DailyPortfolioAction) => {
+    if (act.tradeId) {
+      openInspectorForTradeId(act.tradeId);
+      return;
+    }
+    const matched = allInspectableTrades.find(
+      (t) => t.symbol === act.symbol && (t.entryDate === act.date || t.exitDate === act.date)
+    );
+    if (matched) openInspectorForTradeId(matched.id);
+  };
 
   const handleLogRun = () => {
     onLogBacktest(
@@ -937,6 +970,19 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
         </div>
       </section>
 
+      {/* Trade + Option Chart Inspector (Opens ABOVE Daily Buy/Sell Execution Tracker when a contract is clicked) */}
+      <div ref={inspectorAnchorRef}>
+        {inspectedTrade && (
+          <PortfolioTradeInspectorModal
+            trade={inspectedTrade}
+            symbolBars={activeInstruments[inspectedTrade.symbol] ?? []}
+            sectorBars={activeSectors[inspectedTrade.sector] ?? []}
+            niftyBars={activeInstruments['NIFTY'] ?? []}
+            onClose={() => setInspectedTradeId(null)}
+          />
+        )}
+      </div>
+
       {/* Daily Buy/Sell Activity Tracker & Closed Portfolio Trades */}
       <section
         aria-label="Daily Portfolio Buy Sell Tracker"
@@ -948,7 +994,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
               Daily Buy / Sell Execution Tracker &amp; Portfolio Ledger
             </h3>
             <p className="text-xs text-[#94A3B8] mt-0.5">
-              Showing latest 60 chronological executions from {result.dailyActions.length} total daily actions
+              Showing latest 60 chronological executions from {result.dailyActions.length} total daily actions · Click any contract to open its Trade + Option Chart &amp; Sector Direction above
             </p>
           </div>
           <div className="flex items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md">
@@ -984,7 +1030,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                 <tr className="border-b border-[#1E293B] text-[11px] text-[#94A3B8] bg-[#0F172A]/60">
                   <th className="py-2.5 px-4">Date</th>
                   <th className="py-2.5 px-3">Daily Action</th>
-                  <th className="py-2.5 px-3">Contract</th>
+                  <th className="py-2.5 px-3">Contract (Click for Chart)</th>
                   <th className="py-2.5 px-3 text-right">Spot Price ₹</th>
                   <th className="py-2.5 px-3 text-right">Capital Used ₹</th>
                   <th className="py-2.5 px-3 text-right">Realized PnL ₹</th>
@@ -995,8 +1041,13 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                 {result.dailyActions
                   .slice(-60)
                   .reverse()
-                  .map((act, idx) => (
-                    <tr key={`${act.date}-${act.symbol}-${idx}`} className="hover:bg-[#1E293B]/40">
+                  .map((act, idx) => {
+                    const isSelected = Boolean(act.tradeId && act.tradeId === inspectedTradeId);
+                    return (
+                    <tr
+                      key={`${act.date}-${act.symbol}-${idx}`}
+                      className={isSelected ? 'bg-[#1D4ED8]/20' : 'hover:bg-[#1E293B]/40'}
+                    >
                       <td className="py-2 px-4 text-[#CBD5E1] whitespace-nowrap">{act.date}</td>
                       <td
                         className={`py-2 px-3 font-sans font-semibold whitespace-nowrap ${
@@ -1013,16 +1064,21 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                               ? 'EXIT (PROFIT)'
                               : 'EXIT (LOSS)'}
                       </td>
-                      <td
-                        className={`py-2 px-3 font-semibold whitespace-nowrap ${
-                          act.contractLabel.startsWith('SELL ')
-                            ? 'text-[#F59E0B]'
-                            : act.contractLabel.startsWith('BUY ')
-                              ? 'text-[#38BDF8]'
-                              : 'text-white'
-                        }`}
-                      >
-                        {act.contractLabel}
+                      <td className="py-2 px-3 whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => openInspectorForDailyAction(act)}
+                          title={`Open Trade & Option Chart for ${act.contractLabel}`}
+                          className={`font-semibold text-left hover:underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#38BDF8] rounded cursor-pointer ${
+                            act.contractLabel.startsWith('SELL ')
+                              ? 'text-[#F59E0B]'
+                              : act.contractLabel.startsWith('BUY ')
+                                ? 'text-[#38BDF8]'
+                                : 'text-white'
+                          }`}
+                        >
+                          {act.contractLabel}
+                        </button>
                       </td>
                       <td className="py-2 px-3 text-right text-white">{act.price.toFixed(1)}</td>
                       <td className="py-2 px-3 text-right text-[#CBD5E1]">
@@ -1043,7 +1099,8 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                       </td>
                       <td className="py-2 px-4 font-sans text-[#94A3B8]">{act.reason}</td>
                     </tr>
-                  ))}
+                    );
+                  })}
               </tbody>
             </table>
           ) : (
@@ -1065,13 +1122,19 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                   .slice(-60)
                   .reverse()
                   .map((t) => (
-                    <tr key={t.id} className="hover:bg-[#1E293B]/40">
+                    <tr
+                      key={t.id}
+                      className={t.id === inspectedTradeId ? 'bg-[#1D4ED8]/20' : 'hover:bg-[#1E293B]/40'}
+                    >
                       <td className="py-2 px-4 text-[#CBD5E1] whitespace-nowrap">
                         {t.entryDate} → {t.exitDate}
                       </td>
                       <td className="py-2 px-3 whitespace-nowrap">
-                        <div
-                          className={`font-semibold ${
+                        <button
+                          type="button"
+                          onClick={() => openInspectorForTradeId(t.id)}
+                          title={`Open Trade & Option Chart for ${t.optionContract ?? `${t.symbol} EQ`}`}
+                          className={`font-semibold text-left hover:underline underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#38BDF8] rounded cursor-pointer ${
                             t.optionAction === 'SELL'
                               ? 'text-[#F59E0B]'
                               : t.optionAction === 'BUY'
@@ -1080,7 +1143,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
                           }`}
                         >
                           {t.optionContract ?? `${t.symbol} EQ`}
-                        </div>
+                        </button>
                         <div className="text-[11px] font-sans text-[#64748B]">{t.sector}</div>
                       </td>
                       <td

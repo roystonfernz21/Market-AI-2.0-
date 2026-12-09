@@ -32,62 +32,59 @@ function classifyQuadrant(rsRatio: number, rsMomentum: number): RotationQuadrant
 export function computeRrgHistory(
   assetBars: OhlcBar[],
   benchmarkBars: OhlcBar[],
-  lookback = 20,
+  lookback = 30,
   momentumPeriod = 10
 ): RrgSeriesPoint[] {
   const n = Math.min(assetBars.length, benchmarkBars.length);
-  const lb = Math.max(8, Math.min(60, Math.round(lookback)));
-  const mp = Math.max(4, Math.min(30, Math.round(momentumPeriod)));
-  if (n < lb + mp + 3) return [];
+  const longWin = Math.max(12, Math.min(60, Math.round(lookback === 20 ? 30 : lookback)));
+  const shortWin = Math.max(4, Math.min(15, Math.round(longWin / 3)));
+  const momWin = Math.max(4, Math.min(30, Math.round(momentumPeriod)));
+  if (n < longWin + momWin + 2) return [];
 
   const aSlice = assetBars.slice(assetBars.length - n);
   const bSlice = benchmarkBars.slice(benchmarkBars.length - n);
 
-  const rs: number[] = [];
+  const rs: number[] = new Array(n);
   for (let i = 0; i < n; i++) {
-    rs.push((aSlice[i].close / Math.max(0.01, bSlice[i].close)) * 100);
+    rs[i] = (aSlice[i].close / Math.max(0.01, bSlice[i].close)) * 100;
   }
 
-  // Normalized RS-Ratio centered at 100 using rolling mean & std over `lb`
-  const rsRatioSeries: (number | null)[] = new Array(n).fill(null);
-  for (let i = lb - 1; i < n; i++) {
+  const smaAt = (arr: (number | null)[], endIdx: number, win: number): number | null => {
+    if (endIdx < win - 1) return null;
     let sum = 0;
-    for (let j = i - lb + 1; j <= i; j++) sum += rs[j];
-    const mean = sum / lb;
-    let variance = 0;
-    for (let j = i - lb + 1; j <= i; j++) {
-      const diff = rs[j] - mean;
-      variance += diff * diff;
+    for (let j = endIdx - win + 1; j <= endIdx; j++) {
+      const v = arr[j];
+      if (v === null || !Number.isFinite(v)) return null;
+      sum += v;
     }
-    const std = Math.sqrt(variance / lb);
-    const z = std > 1e-6 ? (rs[i] - mean) / std : 0;
-    rsRatioSeries[i] = round2(100 + Math.max(-6, Math.min(6, z * 1.5)));
-  }
+    return sum / win;
+  };
 
-  // RS-Momentum = rate-of-change of RS-Ratio over `mp` bars, standardized around 100
-  const rocSeries: (number | null)[] = new Array(n).fill(null);
-  for (let i = lb - 1 + mp; i < n; i++) {
-    const cur = rsRatioSeries[i];
-    const prev = rsRatioSeries[i - mp];
-    if (cur !== null && prev !== null && prev > 0) {
-      rocSeries[i] = ((cur - prev) / prev) * 100;
+  // Exact JdK / StockMojo SMA-Ratio: RS-Ratio = 100 * SMA(RS, 10) / SMA(RS, 30)
+  const rsRatioSeries: (number | null)[] = new Array(n).fill(null);
+  for (let i = longWin - 1; i < n; i++) {
+    const fast = smaAt(rs, i, shortWin);
+    const slow = smaAt(rs, i, longWin);
+    if (fast !== null && slow !== null && slow > 0) {
+      rsRatioSeries[i] = (fast / slow) * 100;
     }
   }
 
+  // Exact JdK / StockMojo Momentum: RS-Momentum = 100 * RS-Ratio / SMA(RS-Ratio, 10)
   const points: RrgSeriesPoint[] = [];
-  const startIdx = lb - 1 + mp;
+  const startIdx = longWin - 1 + momWin - 1;
   for (let i = startIdx; i < n; i++) {
     const curRatio = rsRatioSeries[i];
-    const curRoc = rocSeries[i];
-    if (curRatio === null || curRoc === null) continue;
+    const meanRatio = smaAt(rsRatioSeries, i, momWin);
+    if (curRatio === null || meanRatio === null || meanRatio <= 0) continue;
 
-    // Smooth momentum scaling centered at 100
-    const rsMomentum = round2(100 + Math.max(-6, Math.min(6, curRoc * 2.2)));
+    const rsRatio = round2(curRatio);
+    const rsMomentum = round2((curRatio / meanRatio) * 100);
     points.push({
       time: aSlice[i].time,
-      rsRatio: curRatio,
+      rsRatio,
       rsMomentum,
-      quadrant: classifyQuadrant(curRatio, rsMomentum),
+      quadrant: classifyQuadrant(rsRatio, rsMomentum),
     });
   }
 

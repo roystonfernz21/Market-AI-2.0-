@@ -1,11 +1,15 @@
 import { apiFetch, apiUrl, marketWebSocketUrl } from './engine/api';
+import { useAuth } from './LoginGate';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   Download,
   Grid2x2,
+  LogOut,
   Menu,
+  PanelLeftClose,
+  PanelLeftOpen,
   Pause,
   Play,
   RefreshCw,
@@ -59,6 +63,7 @@ import {
 import { DEFAULT_TRADING_AI_MODULES } from './engine/tradingAiModules';
 import {
   ExecutionLogEntry,
+  InstrumentMeta,
   MarketOverviewPayload,
   OhlcBar,
   PaperPosition,
@@ -69,6 +74,12 @@ import {
   TradeMode,
   TradeSignal,
 } from './engine/types';
+import {
+  NseFullUniversePayload,
+  NseUniverseSecurity,
+  filterAndSortNseUniverse,
+} from './engine/nseFullUniverse';
+import { RrgSectorsApiPayload } from './engine/stockMojoRrg';
 import { TechnicalChartPanel } from './components/TechnicalChartPanel';
 import { SignalsTableView } from './components/SignalsTableView';
 import { HeatmapRotationView } from './components/HeatmapRotationView';
@@ -78,8 +89,13 @@ import { ExecutionLogView } from './components/ExecutionLogView';
 import { StrategyStudioView } from './components/StrategyStudioView';
 import { AlphaScannerView } from './components/AlphaScannerView';
 import { AlphaStrategyConfigPanel } from './components/alphaScanner/AlphaStrategyConfigPanel';
+import { MarketPulseView } from './components/MarketPulseView';
+import { NseUniverseScreenerView } from './components/NseUniverseScreenerView';
+import { buildMarketPulseSnapshot } from './engine/marketPulse';
 
 type NavTab = 'desk' | 'rotation' | 'strategies' | 'backtest' | 'portfolio';
+
+const APP_LOGO_URL = `${import.meta.env.BASE_URL}market-ai-logo.svg`;
 
 const STRATEGIES_STORAGE_KEY = 'marketlab_custom_strategies_v1';
 
@@ -119,11 +135,13 @@ const CHART_INTERVAL_MAP: Record<TimeframeKey, string> = {
 };
 
 export default function App() {
+  const { user, logout } = useAuth();
   const [activeTab, setActiveTab] = useState<NavTab>('desk');
-  const [deskSubTab, setDeskSubTab] = useState<'chart' | 'alpha'>('chart');
+  const [deskSubTab, setDeskSubTab] = useState<'pulse' | 'chart' | 'alpha' | 'universe'>('pulse');
   const [strategySubTab, setStrategySubTab] = useState<'alpha_rules' | 'gemini_studio'>('alpha_rules');
   const [portfolioSubTab, setPortfolioSubTab] = useState<'risk_positions' | 'history_audit'>('risk_positions');
   const [backtestInitialMode, setBacktestInitialMode] = useState<BacktestLabMode>('SINGLE_STOCK');
+  const [sidebarFolded, setSidebarFolded] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [tradeMode, setTradeMode] = useState<TradeMode>('OPTION');
   const [chartTimeframe, setChartTimeframe] = useState<TimeframeKey>('1D');
@@ -134,6 +152,13 @@ export default function App() {
   const [loadingNews, setLoadingNews] = useState(false);
 
   const [marketData, setMarketData] = useState<MarketOverviewPayload | null>(null);
+  const [fullNseUniverse, setFullNseUniverse] = useState<NseFullUniversePayload | null>(null);
+  const [loadingFullUniverse, setLoadingFullUniverse] = useState(false);
+  const [rrgSectorsPayload, setRrgSectorsPayload] = useState<RrgSectorsApiPayload | null>(null);
+  const [loadingRrgSectors, setLoadingRrgSectors] = useState(false);
+  const [loadingDynamicSymbol, setLoadingDynamicSymbol] = useState<string | null>(null);
+  const [dynamicMetaMap, setDynamicMetaMap] = useState<Record<string, InstrumentMeta>>({});
+  const dynamicInstrumentsRef = useRef<Record<string, OhlcBar[]>>({});
   const [liveQuotes, setLiveQuotes] = useState<Record<string, LiveQuoteTick>>({});
   const [lastTickMs, setLastTickMs] = useState<number | null>(null);
   const [streamPaused, setStreamPaused] = useState(false);
@@ -142,7 +167,8 @@ export default function App() {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [selectedSymbol, setSelectedSymbol] = useState<string>('NIFTY');
 
-  // Top Stock & Option Search state + Saved Custom Strategies state
+  // Top Stock, Option & Workspace Command Search state + Saved Custom Strategies state
+  const topSearchInputRef = useRef<HTMLInputElement | null>(null);
   const [topSearchQuery, setTopSearchQuery] = useState('');
   const [topSearchOpen, setTopSearchOpen] = useState(false);
   const [savedStrategies, setSavedStrategies] = useState<CustomStrategyRuleSet[]>(() =>
@@ -345,7 +371,14 @@ export default function App() {
           throw new Error(`Market API responded with status ${res.status}`);
         }
         const payload = (await res.json()) as MarketOverviewPayload;
-        setMarketData(payload);
+        // Preserve any dynamically loaded NSE securities from the 2,700+ directory across 60s refreshes
+        setMarketData({
+          ...payload,
+          instruments: {
+            ...dynamicInstrumentsRef.current,
+            ...payload.instruments,
+          },
+        });
 
         appendLog(
           'INFO',
@@ -373,13 +406,180 @@ export default function App() {
     [appendLog]
   );
 
+  const loadFullNseUniverse = useCallback(async (forceRefresh = false) => {
+    setLoadingFullUniverse(true);
+    try {
+      const res = await apiFetch(
+        apiUrl(forceRefresh ? '/api/market/nse-universe?refresh=1' : '/api/market/nse-universe')
+      );
+      if (!res.ok) return;
+      const payload = (await res.json()) as NseFullUniversePayload;
+      setFullNseUniverse(payload);
+    } catch {
+      // Keep previous universe snapshot if offline
+    } finally {
+      setLoadingFullUniverse(false);
+    }
+  }, []);
+
+  const loadRrgSectors = useCallback(async (forceRefresh = false) => {
+    setLoadingRrgSectors(true);
+    try {
+      const res = await apiFetch(
+        apiUrl(forceRefresh ? '/api/market/rrg-sectors?refresh=1' : '/api/market/rrg-sectors')
+      );
+      if (!res.ok) return;
+      const payload = (await res.json()) as RrgSectorsApiPayload;
+      setRrgSectorsPayload(payload);
+    } catch {
+      // Keep previous RRG snapshot if transient failure
+    } finally {
+      setLoadingRrgSectors(false);
+    }
+  }, []);
+
+  const openAnyNseSecurity = useCallback(
+    async (sec: NseUniverseSecurity, destination: 'chart' | 'backtest' = 'chart') => {
+      const sym = sec.symbol.toUpperCase().trim();
+      const alreadyLoaded = Boolean(marketData?.instruments?.[sym]?.length);
+
+      if (alreadyLoaded) {
+        setSelectedSymbol(sym);
+        if (destination === 'backtest') {
+          setBacktestInitialMode('SINGLE_STOCK');
+          setActiveTab('backtest');
+        } else {
+          setActiveTab('desk');
+          setDeskSubTab('chart');
+        }
+        return;
+      }
+
+      setLoadingDynamicSymbol(sym);
+      try {
+        const res = await apiFetch(
+          apiUrl(`/api/market/candles?symbol=${encodeURIComponent(sym)}&interval=1d`)
+        );
+        if (!res.ok) throw new Error(`Unable to fetch live NSE candles for ${sym}`);
+        const data = (await res.json()) as {
+          symbol: string;
+          candles?: OhlcBar[];
+          meta?: {
+            name: string;
+            sector: SectorName;
+            lotSize: number;
+            strikeStep: number;
+            yahooSymbol: string;
+          };
+        };
+
+        if (Array.isArray(data.candles) && data.candles.length >= 30) {
+          const latestClose = data.candles[data.candles.length - 1].close;
+          const meta: InstrumentMeta = {
+            symbol: sym,
+            yahooSymbol: data.meta?.yahooSymbol ?? sec.yahooSymbol,
+            name: data.meta?.name ?? sec.name,
+            sector: data.meta?.sector ?? sec.sector,
+            lotSize: data.meta?.lotSize ?? Math.max(1, sec.marketLot),
+            strikeStep:
+              data.meta?.strikeStep ??
+              (latestClose >= 5000 ? 100 : latestClose >= 1500 ? 50 : latestClose >= 400 ? 10 : 5),
+            weightInPortfolio: 5,
+            basePrice: latestClose,
+          };
+
+          dynamicInstrumentsRef.current[sym] = data.candles;
+          setDynamicMetaMap((prev) => ({ ...prev, [sym]: meta }));
+          setMarketData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  instruments: {
+                    ...prev.instruments,
+                    [sym]: data.candles as OhlcBar[],
+                  },
+                }
+              : prev
+          );
+          setSelectedSymbol(sym);
+          if (destination === 'backtest') {
+            setBacktestInitialMode('SINGLE_STOCK');
+            setActiveTab('backtest');
+          } else {
+            setActiveTab('desk');
+            setDeskSubTab('chart');
+          }
+          appendLog(
+            'INFO',
+            'DATA_FEED',
+            sym,
+            `Loaded live 2Y NSE daily candles for ${sym} (${sec.name}) on demand.`,
+            { bars: data.candles.length, ltp: latestClose, sector: meta.sector }
+          );
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : `Failed to load live NSE history for ${sym}.`
+        );
+      } finally {
+        setLoadingDynamicSymbol(null);
+      }
+    },
+    [marketData, appendLog]
+  );
+
+  const inspectAnySymbol = useCallback(
+    (rawSymbol: string) => {
+      const sym = rawSymbol.toUpperCase().trim();
+      if (!sym) return;
+      if (marketData?.instruments?.[sym]?.length) {
+        setSelectedSymbol(sym);
+        setDeskSubTab('chart');
+        setActiveTab('desk');
+        return;
+      }
+      const match = fullNseUniverse?.securities.find((s) => s.symbol === sym);
+      const sec: NseUniverseSecurity = match ?? {
+        symbol: sym,
+        yahooSymbol: `${sym}.NS`,
+        name: sym,
+        series: 'EQ',
+        securityType: 'EQ',
+        isin: '',
+        listingDate: '',
+        marketLot: 1,
+        faceValue: 10,
+        industry: 'NSE Equity',
+        sector: 'Index',
+        isFoCore: false,
+        ltp: null,
+        prevClose: null,
+        open: null,
+        high: null,
+        low: null,
+        change: null,
+        changePct: null,
+        volume: null,
+        turnoverLakhs: null,
+        trades: null,
+        deliveryQty: null,
+        deliveryPct: null,
+        tradeDate: null,
+      };
+      void openAnyNseSecurity(sec, 'chart');
+    },
+    [marketData, fullNseUniverse, openAnyNseSecurity]
+  );
+
   useEffect(() => {
     loadMarketData(false);
+    void loadFullNseUniverse(false);
+    void loadRrgSectors(false);
     const interval = setInterval(() => {
       loadMarketData(false);
     }, 60_000);
     return () => clearInterval(interval);
-  }, [loadMarketData]);
+  }, [loadMarketData, loadFullNseUniverse, loadRrgSectors]);
 
   // Real-time WebSocket market stream with requestAnimationFrame coalescing & auto-reconnect
   useEffect(() => {
@@ -554,8 +754,12 @@ export default function App() {
       }
     }
 
+    const allActiveMetas: InstrumentMeta[] = [
+      ...NSE_FO_UNIVERSE,
+      ...Object.values(dynamicMetaMap),
+    ];
     const computedSignals: TradeSignal[] = [];
-    for (const meta of NSE_FO_UNIVERSE) {
+    for (const meta of allActiveMetas) {
       const bars = marketData.instruments[meta.symbol];
       if (!bars || bars.length < 30) continue;
       const metric = sectorMap.get(meta.sector);
@@ -569,7 +773,7 @@ export default function App() {
       sectorMetrics: sectorList.sort((a, b) => b.rsRatio - a.rsRatio),
       baseSignals: rankedSignals,
     };
-  }, [marketData]);
+  }, [marketData, dynamicMetaMap]);
 
   const alphaUniverseInput = useMemo(
     () => ({
@@ -649,14 +853,129 @@ export default function App() {
     sectorMetrics,
   ]);
 
-  // Unified instant search across ALL NSE F&O stocks AND CE/PE option strikes
+  // Unified instant search across ALL NSE F&O stocks, CE/PE option strikes, AND all 2,700+ NSE listed equities & ETFs
   const topSearchResults = useMemo(() => {
     const livePriceMap: Record<string, { price: number; changePct: number }> = {};
     for (const [sym, tick] of Object.entries(liveQuotes)) {
       livePriceMap[sym] = { price: tick.price, changePct: tick.changePct };
     }
-    return searchStocksAndOptions(topSearchQuery, signals, livePriceMap, 12);
+    return searchStocksAndOptions(topSearchQuery, signals, livePriceMap, 8);
   }, [topSearchQuery, signals, liveQuotes]);
+
+  const topUniverseSearchResults = useMemo(() => {
+    const q = topSearchQuery.trim();
+    if (!q || !fullNseUniverse) return [];
+    const loadedSet = new Set(signals.map((s) => s.symbol));
+    return filterAndSortNseUniverse(fullNseUniverse.securities, {
+      search: q,
+      sortBy: 'turnover',
+      sortDir: 'desc',
+    })
+      .filter((sec) => !loadedSet.has(sec.symbol))
+      .slice(0, 8);
+  }, [topSearchQuery, fullNseUniverse, signals]);
+
+  const workspaceShortcuts = useMemo(() => {
+    const all = [
+      {
+        id: 'ws-pulse',
+        label: 'Market Pulse Intelligence',
+        subtitle: 'Session mood, expected NIFTY/BANKNIFTY ranges, VIX & F&O order flow',
+        run: () => {
+          setActiveTab('desk');
+          setDeskSubTab('pulse');
+        },
+      },
+      {
+        id: 'ws-universe',
+        label: `All NSE Directory (${fullNseUniverse ? fullNseUniverse.totalCount.toLocaleString('en-IN') : '2,700+'})`,
+        subtitle: 'Search & load any NSE equity or ETF with official Bhavcopy & live Yahoo charts',
+        run: () => {
+          setActiveTab('desk');
+          setDeskSubTab('universe');
+        },
+      },
+      {
+        id: 'ws-chart',
+        label: 'Chart & Live Signals',
+        subtitle: 'Technical candlesticks, Royston dots, Order Blocks & ranked table',
+        run: () => {
+          setActiveTab('desk');
+          setDeskSubTab('chart');
+        },
+      },
+      {
+        id: 'ws-alpha',
+        label: 'Alpha 18-Step Scanner',
+        subtitle: 'Strict P1–P9 NSE options scanner & watchlist',
+        run: () => {
+          setActiveTab('desk');
+          setDeskSubTab('alpha');
+        },
+      },
+      {
+        id: 'ws-rotation',
+        label: 'Sector & Heatmap (RRG)',
+        subtitle: 'StockMojo-style interactive RRG rotation trails & F&O breadth heatmap',
+        run: () => setActiveTab('rotation'),
+      },
+      {
+        id: 'ws-portfolio-bt',
+        label: 'Multi-Year Portfolio Backtest',
+        subtitle: 'Daily Buy/Sell execution tracker, equity curve & trade chart inspector',
+        run: () => {
+          setBacktestInitialMode('PORTFOLIO');
+          setActiveTab('backtest');
+        },
+      },
+      {
+        id: 'ws-strategies',
+        label: 'Strategy Builder & Gemini Coach',
+        subtitle: 'Configure Alpha P1–P9 rules or teach custom indicator strategies',
+        run: () => setActiveTab('strategies'),
+      },
+      {
+        id: 'ws-portfolio',
+        label: 'Portfolio & Risk Sizer',
+        subtitle: 'Live paper positions, RSI Safety Net & audit log',
+        run: () => setActiveTab('portfolio'),
+      },
+    ];
+    const q = topSearchQuery.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) || item.subtitle.toLowerCase().includes(q)
+    );
+  }, [topSearchQuery, fullNseUniverse]);
+
+  // Global Ctrl+K / Cmd+K shortcut to jump straight into Command Search
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        topSearchInputRef.current?.focus();
+        topSearchInputRef.current?.select();
+        setTopSearchOpen(true);
+      } else if (e.key === 'Escape' && topSearchOpen) {
+        setTopSearchOpen(false);
+        topSearchInputRef.current?.blur();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [topSearchOpen]);
+
+  // Real-time Market Pulse Intelligence Snapshot
+  const marketPulse = useMemo(() => {
+    if (!marketData) return null;
+    return buildMarketPulseSnapshot({
+      marketData,
+      signals,
+      sectors: sectorMetrics,
+      liveQuotes,
+    });
+  }, [marketData, signals, sectorMetrics, liveQuotes]);
 
   // Seed initial paper positions and initial signal logs once after first data load
   const [seeded, setSeeded] = useState(false);
@@ -1016,7 +1335,7 @@ export default function App() {
     {
       id: 'desk',
       label: 'Market Desk',
-      subtitle: 'Chart, Signals & Alpha',
+      subtitle: 'Pulse, Chart & Alpha',
       icon: <Activity className="w-4 h-4 shrink-0" />,
       meta: `${alphaScanOutput.recommendations.length}`,
     },
@@ -1133,21 +1452,52 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#0B111A] text-[#E2E8F0] flex">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex lg:flex-col w-60 shrink-0 bg-[#0F172A] border-r border-[#1E293B] sticky top-0 h-screen">
-        <div className="h-16 px-3 flex items-center border-b border-[#1E293B]">
-          <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI Trading Intelligence" className="w-full max-w-[210px] h-auto object-contain" />
+      {/* Desktop Sidebar (supports Fold Menu to compact icon rail) */}
+      <aside
+        className={`hidden lg:flex lg:flex-col shrink-0 bg-[#0F172A] border-r border-[#1E293B] sticky top-0 h-screen transition-[width] duration-200 ${
+          sidebarFolded ? 'w-[68px]' : 'w-60'
+        }`}
+      >
+        <div
+          className={`h-16 border-b border-[#1E293B] flex items-center ${
+            sidebarFolded ? 'justify-center px-2' : 'justify-between px-3 gap-2'
+          }`}
+        >
+          {!sidebarFolded && (
+            <img
+              src={APP_LOGO_URL}
+              alt="Market AI Trading Intelligence"
+              referrerPolicy="no-referrer"
+              className="w-full max-w-[172px] h-auto object-contain"
+            />
+          )}
+          <button
+            type="button"
+            onClick={() => setSidebarFolded((f) => !f)}
+            aria-label={sidebarFolded ? 'Expand sidebar menu' : 'Fold sidebar menu'}
+            title={sidebarFolded ? 'Expand menu' : 'Fold menu'}
+            className="p-1.5 text-[#94A3B8] hover:text-white hover:bg-[#1E293B] rounded-md shrink-0 transition-colors"
+          >
+            {sidebarFolded ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
+            )}
+          </button>
         </div>
 
-        <nav aria-label="Primary sections" className="flex-1 p-3 space-y-1">
+        <nav aria-label="Primary sections" className={`flex-1 ${sidebarFolded ? 'p-2' : 'p-3'} space-y-1`}>
           {navItems.map((item) => {
             const active = activeTab === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
+                title={sidebarFolded ? item.label : undefined}
                 onClick={() => setActiveTab(item.id)}
-                className={`w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left rounded-md transition-colors ${
+                className={`w-full flex items-center ${
+                  sidebarFolded ? 'justify-center px-2 py-2.5' : 'justify-between gap-2 px-3 py-2.5'
+                } text-left rounded-md transition-colors ${
                   active
                     ? 'bg-[#2563EB] text-white'
                     : 'text-[#94A3B8] hover:text-white hover:bg-[#1E293B]/60'
@@ -1155,20 +1505,22 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5 min-w-0">
                   {item.icon}
-                  <span className="min-w-0">
-                    <span className="block text-sm font-medium leading-tight truncate">
-                      {item.label}
+                  {!sidebarFolded && (
+                    <span className="min-w-0">
+                      <span className="block text-sm font-medium leading-tight truncate">
+                        {item.label}
+                      </span>
+                      <span
+                        className={`block text-[10px] leading-tight mt-0.5 truncate ${
+                          active ? 'text-white/75' : 'text-[#64748B]'
+                        }`}
+                      >
+                        {item.subtitle}
+                      </span>
                     </span>
-                    <span
-                      className={`block text-[10px] leading-tight mt-0.5 truncate ${
-                        active ? 'text-white/75' : 'text-[#64748B]'
-                      }`}
-                    >
-                      {item.subtitle}
-                    </span>
-                  </span>
+                  )}
                 </span>
-                {item.meta !== undefined && (
+                {!sidebarFolded && item.meta !== undefined && (
                   <span
                     className={`text-[11px] font-mono tabular-nums shrink-0 ${
                       active ? 'text-white/90' : 'text-[#64748B]'
@@ -1183,61 +1535,102 @@ export default function App() {
         </nav>
 
         {/* Global Execution Mode Switch (Stock vs Auto-Strike Option) */}
-        <div className="px-3 pb-3">
-          <div className="p-3 bg-[#0B111A] border border-[#1E293B] rounded-lg space-y-2">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="font-medium text-[#94A3B8]">Setup Trade Mode</span>
-              <span className="font-mono text-[#38BDF8]">
-                {tradeMode === 'OPTION' ? 'Auto-Strike' : 'Cash EQ'}
-              </span>
+        {!sidebarFolded ? (
+          <div className="px-3 pb-3">
+            <div className="p-3 bg-[#0B111A] border border-[#1E293B] rounded-lg space-y-2">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="font-medium text-[#94A3B8]">Setup Trade Mode</span>
+                <span className="font-mono text-[#38BDF8]">
+                  {tradeMode === 'OPTION' ? 'Auto-Strike' : 'Cash EQ'}
+                </span>
+              </div>
+              <div
+                role="group"
+                aria-label="Global trade mode"
+                className="grid grid-cols-2 gap-1 p-1 bg-[#111827] border border-[#1E293B] rounded-md"
+              >
+                <button
+                  type="button"
+                  onClick={() => setTradeMode('STOCK')}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    tradeMode === 'STOCK'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Stock
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTradeMode('OPTION')}
+                  className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
+                    tradeMode === 'OPTION'
+                      ? 'bg-[#089981] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Option
+                </button>
+              </div>
             </div>
-            <div
-              role="group"
-              aria-label="Global trade mode"
-              className="grid grid-cols-2 gap-1 p-1 bg-[#111827] border border-[#1E293B] rounded-md"
+          </div>
+        ) : (
+          <div className="px-2 pb-2">
+            <button
+              type="button"
+              onClick={() => setTradeMode((m) => (m === 'OPTION' ? 'STOCK' : 'OPTION'))}
+              title={`Trade mode: ${tradeMode} (click to switch)`}
+              className={`w-full py-1.5 text-[10px] font-mono font-semibold rounded border transition-colors ${
+                tradeMode === 'OPTION'
+                  ? 'bg-[#089981]/20 border-[#089981]/60 text-[#34D399]'
+                  : 'bg-[#2563EB]/20 border-[#2563EB]/60 text-[#93C5FD]'
+              }`}
             >
+              {tradeMode === 'OPTION' ? 'OPT' : 'EQ'}
+            </button>
+          </div>
+        )}
+
+        {/* Account Identity + Sign Out & Quiet Feed Metadata */}
+        <div className={`${sidebarFolded ? 'p-2' : 'p-3.5'} border-t border-[#1E293B] space-y-2.5`}>
+          {user && (
+            <div
+              className={`flex items-center ${
+                sidebarFolded ? 'justify-center' : 'justify-between gap-2'
+              }`}
+            >
+              {!sidebarFolded && (
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-white truncate">
+                    {user.role === 'admin' ? 'Admin' : user.id.split('@')[0]}
+                  </div>
+                  <div className="text-[10px] font-mono text-[#64748B] truncate">
+                    {user.role === 'admin' ? 'Admin Workspace' : user.id}
+                  </div>
+                </div>
+              )}
               <button
                 type="button"
-                onClick={() => setTradeMode('STOCK')}
-                className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                  tradeMode === 'STOCK'
-                    ? 'bg-[#2563EB] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
+                onClick={logout}
+                title="Sign out"
+                aria-label="Sign out"
+                className={`inline-flex items-center gap-1.5 rounded-md border border-[#1E293B] bg-[#0B111A] hover:border-[#38BDF8] text-[#CBD5E1] hover:text-white transition-colors shrink-0 ${
+                  sidebarFolded ? 'p-2' : 'px-2.5 py-1.5 text-[11px] font-medium'
                 }`}
               >
-                Stock
-              </button>
-              <button
-                type="button"
-                onClick={() => setTradeMode('OPTION')}
-                className={`py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap ${
-                  tradeMode === 'OPTION'
-                    ? 'bg-[#089981] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                Option
+                <LogOut className="w-3.5 h-3.5" />
+                {!sidebarFolded && <span>Sign out</span>}
               </button>
             </div>
-            <p className="text-[11px] text-[#64748B] leading-snug">
-              {tradeMode === 'OPTION'
-                ? 'Automatically picks ATM/ITM CE or PE strikes across signals, backtests & risk sizing.'
-                : 'Sizes cash equity shares with underlying stop-loss and target levels.'}
-            </p>
-          </div>
-        </div>
+          )}
 
-        {/* Quiet feed metadata footer in sidebar */}
-        <div className="p-4 border-t border-[#1E293B] text-xs text-[#94A3B8] space-y-1">
-          <div className="font-medium text-[#CBD5E1]">
-            {marketData?.source === 'NSE_YAHOO_LIVE' ? 'Live NSE Public Feed' : 'NSE Cached Feed'}
-          </div>
-          <div className="font-mono tabular-nums text-[11px]">
-            {NSE_FO_UNIVERSE.length} NSE F&amp;O Assets · 9 Sectors
-          </div>
-          {displayUpdateTime && (
-            <div className="font-mono tabular-nums text-[11px] text-[#64748B]">
-              Updated {displayUpdateTime}
+          {!sidebarFolded && (
+            <div className="text-[11px] text-[#64748B] font-mono tabular-nums space-y-0.5 pt-1 border-t border-[#1E293B]/70">
+              <div className="text-[#94A3B8]">
+                {marketData?.source === 'NSE_YAHOO_LIVE' ? 'Live NSE Feed' : 'NSE Cached Feed'} ·{' '}
+                {NSE_FO_UNIVERSE.length} F&amp;O
+              </div>
+              {displayUpdateTime && <div>Updated {displayUpdateTime}</div>}
             </div>
           )}
         </div>
@@ -1252,7 +1645,12 @@ export default function App() {
           />
           <aside className="relative z-10 w-64 max-w-[80vw] bg-[#0F172A] border-r border-[#1E293B] flex flex-col">
             <div className="h-16 px-3 flex items-center justify-between border-b border-[#1E293B]">
-              <img src="/Market-AI-2.0-/market-ai-logo.svg" alt="Market AI Trading Intelligence" className="w-full max-w-[210px] h-auto object-contain" />
+              <img
+                src={APP_LOGO_URL}
+                alt="Market AI Trading Intelligence"
+                referrerPolicy="no-referrer"
+                className="w-full max-w-[180px] h-auto object-contain"
+              />
               <button
                 type="button"
                 aria-label="Close navigation menu"
@@ -1282,7 +1680,7 @@ export default function App() {
                 </button>
               ))}
             </nav>
-            <div className="px-3 mt-auto pb-4">
+            <div className="px-3 mt-auto pb-4 space-y-3">
               <div className="p-2.5 bg-[#0B111A] border border-[#1E293B] rounded-md space-y-1.5">
                 <span className="text-[11px] text-[#94A3B8] block">Setup Trade Mode</span>
                 <div className="grid grid-cols-2 gap-1">
@@ -1306,6 +1704,19 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              {user && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMobileNavOpen(false);
+                    logout();
+                  }}
+                  className="w-full py-2 px-3 rounded-md border border-[#1E293B] bg-[#0B111A] hover:border-[#38BDF8] text-xs font-medium text-[#E2E8F0] flex items-center justify-center gap-2"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  <span>Sign out ({user.role === 'admin' ? 'Admin' : user.id.split('@')[0]})</span>
+                </button>
+              )}
             </div>
           </aside>
         </div>
@@ -1333,13 +1744,14 @@ export default function App() {
             </div>
           </div>
 
-          {/* Global Stock & Option Instant Search (Accessible from ANY workspace) */}
+          {/* Global Command Palette & Stock/Option Instant Search (Ctrl+K) */}
           <div className="relative flex-1 max-w-md hidden sm:block">
             <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
             <label htmlFor="top-stock-option-search" className="sr-only">
-              Search all NSE stocks and options
+              Jump to workspace, NSE stock, or option contract
             </label>
             <input
+              ref={topSearchInputRef}
               id="top-stock-option-search"
               type="text"
               value={topSearchQuery}
@@ -1349,10 +1761,10 @@ export default function App() {
                 setTopSearchQuery(e.target.value);
                 setTopSearchOpen(true);
               }}
-              placeholder="Jump to NSE stock or option (RELIANCE, NIFTY 24500 CE)..."
-              className="w-full h-9 pl-8 pr-8 text-xs text-white bg-[#0B111A] border border-[#1E293B] focus:border-[#38BDF8] focus:outline-none rounded-md"
+              placeholder={`Search all ${fullNseUniverse ? fullNseUniverse.totalCount.toLocaleString('en-IN') : '2,700+'} NSE stocks, ETFs, CE/PE strikes...`}
+              className="w-full h-9 pl-8 pr-14 text-xs text-white bg-[#0B111A] border border-[#1E293B] focus:border-[#38BDF8] focus:outline-none rounded-md"
             />
-            {topSearchQuery && (
+            {topSearchQuery ? (
               <button
                 type="button"
                 aria-label="Clear search"
@@ -1361,82 +1773,171 @@ export default function App() {
               >
                 <X className="w-3.5 h-3.5" />
               </button>
+            ) : (
+              <kbd className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-[10px] font-mono text-[#64748B] border border-[#1E293B] bg-[#111827] px-1.5 py-0.5 rounded">
+                Ctrl K
+              </kbd>
             )}
 
             {topSearchOpen && (
               <div
                 role="listbox"
-                aria-label="Matching stocks and options"
-                className="absolute z-50 left-0 right-0 mt-1.5 bg-[#0F172A] border border-[#334155] rounded-lg shadow-2xl max-h-80 overflow-y-auto divide-y divide-[#1E293B]"
+                aria-label="Matching workspaces, stocks, and options"
+                className="absolute z-50 left-0 right-0 mt-1.5 bg-[#0F172A] border border-[#334155] rounded-lg shadow-2xl max-h-96 overflow-y-auto divide-y divide-[#1E293B]"
               >
-                {topSearchResults.length === 0 ? (
+                {workspaceShortcuts.length > 0 && (
+                  <div className="py-1">
+                    <div className="px-3.5 py-1 text-[10px] font-mono uppercase tracking-wider text-[#64748B]">
+                      Quick Workspaces
+                    </div>
+                    {workspaceShortcuts.map((ws) => (
+                      <button
+                        key={ws.id}
+                        type="button"
+                        role="option"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          ws.run();
+                          setTopSearchQuery('');
+                          setTopSearchOpen(false);
+                        }}
+                        className="w-full px-3.5 py-2 text-left hover:bg-[#1E293B]/80 flex items-center justify-between gap-2 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="text-xs font-semibold text-white truncate">{ws.label}</div>
+                          <div className="text-[11px] text-[#94A3B8] truncate">{ws.subtitle}</div>
+                        </div>
+                        <span className="text-[10px] font-mono text-[#38BDF8] shrink-0">JUMP</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {topSearchResults.length === 0 &&
+                topUniverseSearchResults.length === 0 &&
+                workspaceShortcuts.length === 0 ? (
                   <div className="p-3 text-xs text-[#94A3B8]">
-                    No matching NSE stock or option contract found.
+                    No matching workspace, NSE stock, ETF, or option contract found.
                   </div>
                 ) : (
-                  topSearchResults.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      role="option"
-                      onMouseDown={(e) => {
-                        e.preventDefault();
-                        setSelectedSymbol(item.symbol);
-                        if (item.kind === 'OPTION') {
-                          setTradeMode('OPTION');
-                        }
-                        setActiveTab('desk');
-                        setDeskSubTab('chart');
-                        setTopSearchQuery('');
-                        setTopSearchOpen(false);
-                      }}
-                      className="w-full px-3.5 py-2.5 text-left hover:bg-[#1E293B]/80 flex items-center justify-between gap-3 transition-colors"
-                    >
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span
-                            className={`text-[10px] font-mono font-semibold ${
-                              item.kind === 'OPTION' ? 'text-[#38BDF8]' : 'text-[#93C5FD]'
-                            }`}
-                          >
-                            {item.kind}
-                          </span>
-                          <span className="text-xs font-semibold text-white truncate">
-                            {item.title}
-                          </span>
-                          {item.action && (
+                  <>
+                    {topSearchResults.map((item) => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        role="option"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          setSelectedSymbol(item.symbol);
+                          if (item.kind === 'OPTION') {
+                            setTradeMode('OPTION');
+                          }
+                          setActiveTab('desk');
+                          setDeskSubTab('chart');
+                          setTopSearchQuery('');
+                          setTopSearchOpen(false);
+                        }}
+                        className="w-full px-3.5 py-2.5 text-left hover:bg-[#1E293B]/80 flex items-center justify-between gap-3 transition-colors"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
                             <span
                               className={`text-[10px] font-mono font-semibold ${
-                                item.action === 'BUY'
-                                  ? 'text-[#089981]'
-                                  : item.action === 'SELL'
-                                    ? 'text-[#F23645]'
-                                    : 'text-[#F59E0B]'
+                                item.kind === 'OPTION' ? 'text-[#38BDF8]' : 'text-[#93C5FD]'
                               }`}
                             >
-                              {item.action}
+                              {item.kind}
                             </span>
-                          )}
+                            <span className="text-xs font-semibold text-white truncate">
+                              {item.title}
+                            </span>
+                            {item.action && (
+                              <span
+                                className={`text-[10px] font-mono font-semibold ${
+                                  item.action === 'BUY'
+                                    ? 'text-[#089981]'
+                                    : item.action === 'SELL'
+                                      ? 'text-[#F23645]'
+                                      : 'text-[#F59E0B]'
+                                }`}
+                              >
+                                {item.action}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-[#94A3B8] truncate mt-0.5">
+                            {item.subtitle}
+                          </div>
                         </div>
-                        <div className="text-[11px] text-[#94A3B8] truncate mt-0.5">
-                          {item.subtitle}
+                        <div className="text-right font-mono tabular-nums shrink-0">
+                          <div className="text-xs text-white">
+                            ₹{item.price.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              item.changePct >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                            }`}
+                          >
+                            {item.changePct >= 0 ? '+' : ''}
+                            {item.changePct.toFixed(2)}%
+                          </div>
                         </div>
+                      </button>
+                    ))}
+
+                    {topUniverseSearchResults.length > 0 && (
+                      <div className="py-1">
+                        <div className="px-3.5 py-1 text-[10px] font-mono uppercase tracking-wider text-[#38BDF8]">
+                          All NSE Listed Directory (Load Live On Demand)
+                        </div>
+                        {topUniverseSearchResults.map((sec) => (
+                          <button
+                            key={`univ-${sec.symbol}`}
+                            type="button"
+                            role="option"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              void openAnyNseSecurity(sec, 'chart');
+                              setTopSearchQuery('');
+                              setTopSearchOpen(false);
+                            }}
+                            className="w-full px-3.5 py-2 text-left hover:bg-[#1E293B]/80 flex items-center justify-between gap-3 transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[10px] font-mono font-semibold text-[#22C55E]">
+                                  NSE {sec.series}
+                                </span>
+                                <span className="text-xs font-semibold text-white truncate">
+                                  {sec.symbol}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[#94A3B8] truncate mt-0.5">
+                                {sec.name} · {sec.industry}
+                              </div>
+                            </div>
+                            <div className="text-right font-mono tabular-nums shrink-0">
+                              <div className="text-xs text-white">
+                                {sec.ltp !== null
+                                  ? `₹${sec.ltp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}`
+                                  : 'Load Live'}
+                              </div>
+                              {sec.changePct !== null && (
+                                <div
+                                  className={`text-[11px] ${
+                                    sec.changePct >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
+                                  }`}
+                                >
+                                  {sec.changePct >= 0 ? '+' : ''}
+                                  {sec.changePct.toFixed(2)}%
+                                </div>
+                              )}
+                            </div>
+                          </button>
+                        ))}
                       </div>
-                      <div className="text-right font-mono tabular-nums shrink-0">
-                        <div className="text-xs text-white">
-                          ₹{item.price.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
-                        </div>
-                        <div
-                          className={`text-[11px] ${
-                            item.changePct >= 0 ? 'text-[#22C55E]' : 'text-[#EF4444]'
-                          }`}
-                        >
-                          {item.changePct >= 0 ? '+' : ''}
-                          {item.changePct.toFixed(2)}%
-                        </div>
-                      </div>
-                    </button>
-                  ))
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -1463,7 +1964,11 @@ export default function App() {
             </button>
             <button
               type="button"
-              onClick={() => loadMarketData(true)}
+              onClick={() => {
+                void loadMarketData(true);
+                void loadFullNseUniverse(true);
+                void loadRrgSectors(true);
+              }}
               disabled={refreshing}
               className="h-9 px-3 text-xs font-medium text-[#E2E8F0] bg-[#111827] border border-[#1E293B] hover:border-[#334155] rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
@@ -1487,7 +1992,7 @@ export default function App() {
             aria-label="NSE Benchmark Summary"
             className="px-4 sm:px-6 py-2 bg-[#0B111A] border-b border-[#1E293B] overflow-x-auto shrink-0"
           >
-            <div className="max-w-[1600px] mx-auto flex items-center gap-5 text-xs font-mono tabular-nums whitespace-nowrap">
+            <div className="max-w-[1600px] mx-auto flex items-center gap-3.5 text-xs font-mono tabular-nums whitespace-nowrap">
               <div className="flex items-center gap-2">
                 <span className="font-sans text-[11px] text-[#94A3B8]">NIFTY 50</span>
                 <span className="font-semibold text-white">
@@ -1569,6 +2074,28 @@ export default function App() {
                       : 'NEUTRAL'}
                 </span>
               </div>
+
+              {fullNseUniverse && (
+                <>
+                  <span className="text-[#1E293B]" aria-hidden="true">|</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab('desk');
+                      setDeskSubTab('universe');
+                    }}
+                    className="flex items-center gap-1.5 hover:underline"
+                  >
+                    <span className="font-sans text-[11px] text-[#94A3B8]">NSE DIRECTORY</span>
+                    <span className="text-[#38BDF8] font-semibold">
+                      {fullNseUniverse.totalCount.toLocaleString('en-IN')} Stocks &amp; ETFs
+                    </span>
+                    {fullNseUniverse.bhavcopyDate && (
+                      <span className="text-[#64748B]">({fullNseUniverse.bhavcopyDate})</span>
+                    )}
+                  </button>
+                </>
+              )}
             </div>
           </section>
         )}
@@ -1599,7 +2126,7 @@ export default function App() {
             </div>
           ) : (
             <>
-              {/* ==================== WORKSPACE 1: MARKET DESK (CHART & SIGNALS + ALPHA 18-STEP SCANNER) ==================== */}
+              {/* ==================== WORKSPACE 1: MARKET DESK (PULSE + CHART & SIGNALS + ALPHA 18-STEP SCANNER) ==================== */}
               {activeTab === 'desk' && activeSignal && (
                 <div className="space-y-5">
                   <section
@@ -1609,8 +2136,21 @@ export default function App() {
                     <div
                       role="tablist"
                       aria-label="Market Desk views"
-                      className="flex items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md"
+                      className="flex flex-wrap items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md"
                     >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={deskSubTab === 'pulse'}
+                        onClick={() => setDeskSubTab('pulse')}
+                        className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                          deskSubTab === 'pulse'
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        Market Pulse{marketPulse ? ` (${marketPulse.moodScore})` : ''}
+                      </button>
                       <button
                         type="button"
                         role="tab"
@@ -1636,6 +2176,19 @@ export default function App() {
                         }`}
                       >
                         Alpha 18-Step Scanner ({alphaScanOutput.recommendations.length} Trades · {alphaScanOutput.watchlistStocks.length} Watch)
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={deskSubTab === 'universe'}
+                        onClick={() => setDeskSubTab('universe')}
+                        className={`px-3 py-1.5 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                          deskSubTab === 'universe'
+                            ? 'bg-[#2563EB] text-white'
+                            : 'text-[#94A3B8] hover:text-white'
+                        }`}
+                      >
+                        All NSE ({fullNseUniverse ? fullNseUniverse.totalCount.toLocaleString('en-IN') : '2,700+'})
                       </button>
                     </div>
 
@@ -1682,7 +2235,27 @@ export default function App() {
                     </div>
                   </section>
 
-                  {deskSubTab === 'chart' ? (
+                  {deskSubTab === 'pulse' && marketPulse ? (
+                    <MarketPulseView
+                      pulse={marketPulse}
+                      onInspectSymbol={(sym) => {
+                        setSelectedSymbol(sym);
+                        setDeskSubTab('chart');
+                      }}
+                      onOpenSectorRotation={() => setActiveTab('rotation')}
+                      onOpenAlphaScanner={() => setDeskSubTab('alpha')}
+                    />
+                  ) : deskSubTab === 'universe' ? (
+                    <NseUniverseScreenerView
+                      universe={fullNseUniverse}
+                      loading={loadingFullUniverse}
+                      loadingSymbol={loadingDynamicSymbol}
+                      loadedSymbols={new Set(Object.keys(marketData?.instruments ?? {}))}
+                      liveQuotes={liveQuotes}
+                      onRefreshUniverse={() => void loadFullNseUniverse(true)}
+                      onOpenSecurity={(sec, destination) => void openAnyNseSecurity(sec, destination)}
+                    />
+                  ) : deskSubTab === 'chart' ? (
                     <>
                       <TechnicalChartPanel
                         signal={activeSignal}
@@ -1751,17 +2324,17 @@ export default function App() {
                 </div>
               )}
 
-              {/* ==================== WORKSPACE 2: SECTOR & HEATMAP (UNIFIED RRG + BREADTH) ==================== */}
+              {/* ==================== WORKSPACE 2: SECTOR & HEATMAP (STOCKMOJO RRG + TRAJECTORY + HEATMAP) ==================== */}
               {activeTab === 'rotation' && (
                 <HeatmapRotationView
                   signals={signals}
                   sectors={sectorMetrics}
                   alphaSectorRankings={alphaScanOutput.sectorRankings}
-                  onInspectSymbol={(sym) => {
-                    setSelectedSymbol(sym);
-                    setDeskSubTab('chart');
-                    setActiveTab('desk');
-                  }}
+                  instruments={marketData?.instruments ?? {}}
+                  rrgPayload={rrgSectorsPayload}
+                  loadingRrg={loadingRrgSectors}
+                  onRefreshRrg={() => void loadRrgSectors(true)}
+                  onInspectSymbol={inspectAnySymbol}
                 />
               )}
 

@@ -1,6 +1,7 @@
 import { createRoot } from 'react-dom/client';
 import App from './App.tsx';
 import LoginGate from './LoginGate.tsx';
+import { getActiveUserNamespace } from './engine/api';
 import './index.css';
 
 // Keep each account's existing browser-persisted workspace isolated.
@@ -10,7 +11,7 @@ const nativeSet = storage.setItem;
 const nativeRemove = storage.removeItem;
 const nativeClear = storage.clear;
 const prefix = (key: string) => {
-  const user = window.sessionStorage.getItem('marketlab_active_user') ?? 'guest';
+  const user = getActiveUserNamespace();
   return `marketlab:${user}:${key}`;
 };
 storage.getItem = function (key: string) {

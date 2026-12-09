@@ -66,15 +66,21 @@ export interface PortfolioTrade {
   exitPrice: number;
   stopLoss: number;
   target: number;
+  target2?: number;
   quantity: number;
   lots?: number;
   optionContract?: string;
+  optionStrike?: number;
+  optionType?: 'CE' | 'PE';
+  entryOptionPremium?: number;
+  exitOptionPremium?: number;
+  isOpen?: boolean;
   capitalAllocated: number;
   grossPnl: number;
   costs: number;
   netPnl: number;
   rMultiple: number;
-  exitReason: 'TARGET' | 'STOP_LOSS' | 'TIME_EXIT' | 'SIGNAL_FLIP';
+  exitReason: 'TARGET' | 'STOP_LOSS' | 'TIME_EXIT' | 'SIGNAL_FLIP' | 'OPEN';
   exitDetail: string;
   rankScore: number;
   indicatorsUsed: AttributionIndicatorName[];
@@ -85,6 +91,7 @@ export interface PortfolioTrade {
 }
 
 export interface DailyPortfolioAction {
+  tradeId?: string;
   date: string;
   action: 'BUY_ENTRY' | 'SELL_ENTRY' | 'EXIT_WIN' | 'EXIT_LOSS';
   symbol: string;
@@ -165,6 +172,7 @@ export interface PortfolioBacktestResult {
   avgCapitalUtilizationPct: number;
   equityCurve: PortfolioEquityPoint[];
   trades: PortfolioTrade[];
+  openPositionsSnapshot?: PortfolioTrade[];
   dailyActions: DailyPortfolioAction[];
   indicatorAttribution: IndicatorAttributionRow[];
   sectorImpact: RegimeImpactComparison;
@@ -698,6 +706,7 @@ export function runMultiYearPortfolioBacktest(
   }
 
   interface OpenPortfolioPos {
+    posId: string;
     symbol: string;
     sector: SectorName;
     direction: 'LONG' | 'SHORT';
@@ -740,6 +749,7 @@ export function runMultiYearPortfolioBacktest(
   let utilizationSum = 0;
   let breakevenLockSaves = 0;
   let momentumExits = 0;
+  let posSeq = 0;
 
   const openPositions: OpenPortfolioPos[] = [];
   const trades: PortfolioTrade[] = [];
@@ -1018,6 +1028,7 @@ export function runMultiYearPortfolioBacktest(
         const held = Math.max(1, barsHeld);
         let remGrossPnl = 0;
         let remTurnover = 0;
+        let exitOptPrem: number | undefined;
 
         if (config.tradeMode === 'OPTION' && pos.optionEntryPremium !== undefined) {
           const rawExitPrem = priceOptionExit(pos, exitUnderlying, held);
@@ -1026,6 +1037,7 @@ export function runMultiYearPortfolioBacktest(
               ? rawExitPrem * (1 + slippageFrac)
               : rawExitPrem * (1 - slippageFrac)
           );
+          exitOptPrem = exitPrem;
           remGrossPnl =
             pos.optionAction === 'SELL'
               ? (pos.optionEntryPremium - exitPrem) * pos.remQuantity
@@ -1049,7 +1061,7 @@ export function runMultiYearPortfolioBacktest(
         const netPnl = totalGrossPnl - totalCosts;
 
         trades.push({
-          id: `PT-${trades.length + 1}`,
+          id: pos.posId,
           symbol: pos.symbol,
           sector: pos.sector,
           direction: pos.direction,
@@ -1061,9 +1073,14 @@ export function runMultiYearPortfolioBacktest(
           exitPrice: round2(exitUnderlying),
           stopLoss: round2(pos.initialStopLoss),
           target: round2(pos.target1),
+          target2: round2(pos.target2),
           quantity: pos.initialQuantity,
           lots: pos.lots,
           optionContract: pos.optionContract,
+          optionStrike: pos.optionStrike,
+          optionType: pos.optionType,
+          entryOptionPremium: pos.optionEntryPremium,
+          exitOptionPremium: exitOptPrem,
           capitalAllocated: round2(pos.initialCapital),
           grossPnl: round2(totalGrossPnl),
           costs: round2(totalCosts),
@@ -1080,6 +1097,7 @@ export function runMultiYearPortfolioBacktest(
         });
 
         dailyActions.push({
+          tradeId: pos.posId,
           date,
           action: netPnl >= 0 ? 'EXIT_WIN' : 'EXIT_LOSS',
           symbol: pos.symbol,
@@ -1647,8 +1665,10 @@ export function runMultiYearPortfolioBacktest(
         }
 
         cash -= capitalAllocated;
+        const posId = `PT-${++posSeq}`;
 
         openPositions.push({
+          posId,
           symbol: cand.symbol,
           sector: cand.sector,
           direction: cand.direction,
@@ -1684,6 +1704,7 @@ export function runMultiYearPortfolioBacktest(
         });
 
         dailyActions.push({
+          tradeId: posId,
           date: nextDate,
           action: cand.direction === 'LONG' ? 'BUY_ENTRY' : 'SELL_ENTRY',
           symbol: cand.symbol,
@@ -1803,10 +1824,69 @@ export function runMultiYearPortfolioBacktest(
     `Macro Filter Importance: Nifty 50 EMA100 regime score ${niftyImpact.importanceScore}/100 · Sector Rotation score ${sectorImpact.importanceScore}/100.`
   );
 
+  const lastDate = timeline[timeline.length - 1];
+  const openPositionsSnapshot: PortfolioTrade[] = openPositions.map((pos) => {
+    const curClose = featuresBySymbol.get(pos.symbol)?.get(lastDate)?.bar.close ?? pos.entryPrice;
+    const held = Math.max(1, timeline.length - 1 - pos.entryDayIdx);
+    const curOptPrem =
+      config.tradeMode === 'OPTION' && pos.optionEntryPremium !== undefined
+        ? round2(priceOptionExit(pos, curClose, held))
+        : undefined;
+    let openPnl = 0;
+    if (config.tradeMode === 'OPTION' && pos.optionEntryPremium !== undefined && curOptPrem !== undefined) {
+      openPnl =
+        pos.optionAction === 'SELL'
+          ? (pos.optionEntryPremium - curOptPrem) * pos.remQuantity
+          : (curOptPrem - pos.optionEntryPremium) * pos.remQuantity;
+    } else {
+      openPnl =
+        pos.direction === 'LONG'
+          ? (curClose - pos.entryPrice) * pos.remQuantity
+          : (pos.entryPrice - curClose) * pos.remQuantity;
+    }
+    const netPnl = pos.partialGrossPnl + openPnl - pos.partialCosts;
+    return {
+      id: pos.posId,
+      symbol: pos.symbol,
+      sector: pos.sector,
+      direction: pos.direction,
+      tradeMode: config.tradeMode,
+      optionAction: pos.optionAction,
+      entryDate: pos.entryDate,
+      exitDate: lastDate,
+      entryPrice: round2(pos.entryPrice),
+      exitPrice: round2(curClose),
+      stopLoss: round2(pos.initialStopLoss),
+      target: round2(pos.target1),
+      target2: round2(pos.target2),
+      quantity: pos.initialQuantity,
+      lots: pos.lots,
+      optionContract: pos.optionContract,
+      optionStrike: pos.optionStrike,
+      optionType: pos.optionType,
+      entryOptionPremium: pos.optionEntryPremium,
+      exitOptionPremium: curOptPrem,
+      isOpen: true,
+      capitalAllocated: round2(pos.initialCapital),
+      grossPnl: round2(pos.partialGrossPnl + openPnl),
+      costs: round2(pos.partialCosts),
+      netPnl: round2(netPnl),
+      rMultiple: round2(netPnl / Math.max(1, pos.riskTotalInr)),
+      exitReason: 'OPEN',
+      exitDetail: 'Open position (active at end of backtest window)',
+      rankScore: pos.rankScore,
+      indicatorsUsed: pos.indicatorsUsed,
+      sectorAligned: pos.sectorAligned,
+      niftyAligned: pos.niftyAligned,
+      sectorQuadrant: pos.sectorQuadrant,
+      niftyRegime: pos.niftyRegime,
+    };
+  });
+
   return {
     config,
     startDateUsed: timeline[0],
-    endDateUsed: timeline[timeline.length - 1],
+    endDateUsed: lastDate,
     tradingDays: timeline.length,
     symbolsTested: tradeableSymbols.length,
     finalEquity: round2(finalEquity),
@@ -1823,6 +1903,7 @@ export function runMultiYearPortfolioBacktest(
     avgCapitalUtilizationPct: round2(utilizationSum / Math.max(1, timeline.length)),
     equityCurve,
     trades,
+    openPositionsSnapshot,
     dailyActions,
     indicatorAttribution,
     sectorImpact,

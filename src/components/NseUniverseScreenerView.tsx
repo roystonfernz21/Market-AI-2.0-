@@ -1,0 +1,461 @@
+import React, { useMemo, useState } from 'react';
+import {
+  ArrowDownUp,
+  ChevronLeft,
+  ChevronRight,
+  FlaskConical,
+  LineChart,
+  Loader2,
+  RefreshCw,
+  Search,
+} from 'lucide-react';
+import {
+  NseFullUniversePayload,
+  NseUniverseQuickFilter,
+  NseUniverseSecurity,
+  NseUniverseSortKey,
+  filterAndSortNseUniverse,
+} from '../engine/nseFullUniverse';
+import { LiveQuoteTick } from '../engine/liveStream';
+
+interface NseUniverseScreenerViewProps {
+  universe: NseFullUniversePayload | null;
+  loading: boolean;
+  loadingSymbol: string | null;
+  loadedSymbols: Set<string>;
+  liveQuotes: Record<string, LiveQuoteTick>;
+  onRefreshUniverse: () => void;
+  onOpenSecurity: (sec: NseUniverseSecurity, destination: 'chart' | 'backtest') => void;
+}
+
+const PAGE_SIZE = 50;
+
+const QUICK_FILTERS: Array<{ id: NseUniverseQuickFilter; label: string }> = [
+  { id: 'ALL', label: 'All NSE' },
+  { id: 'EQ', label: 'Equities' },
+  { id: 'ETF', label: 'ETFs' },
+  { id: 'FO_CORE', label: 'F&O Core' },
+  { id: 'GAINERS', label: 'Gainers' },
+  { id: 'LOSERS', label: 'Losers' },
+  { id: 'HIGH_DELIVERY', label: 'High Delivery ≥55%' },
+];
+
+export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = ({
+  universe,
+  loading,
+  loadingSymbol,
+  loadedSymbols,
+  liveQuotes,
+  onRefreshUniverse,
+  onOpenSecurity,
+}) => {
+  const [search, setSearch] = useState('');
+  const [quickFilter, setQuickFilter] = useState<NseUniverseQuickFilter>('ALL');
+  const [industry, setIndustry] = useState('ALL');
+  const [sortBy, setSortBy] = useState<NseUniverseSortKey>('turnover');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const [page, setPage] = useState(1);
+
+  const filteredSecurities = useMemo(() => {
+    if (!universe) return [];
+    return filterAndSortNseUniverse(universe.securities, {
+      search,
+      quickFilter,
+      industry,
+      sortBy,
+      sortDir,
+    });
+  }, [universe, search, quickFilter, industry, sortBy, sortDir]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredSecurities.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageStart = (safePage - 1) * PAGE_SIZE;
+  const pageRows = useMemo(
+    () => filteredSecurities.slice(pageStart, pageStart + PAGE_SIZE),
+    [filteredSecurities, pageStart]
+  );
+
+  const handleSort = (key: NseUniverseSortKey) => {
+    if (sortBy === key) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortBy(key);
+      setSortDir(key === 'symbol' ? 'asc' : 'desc');
+    }
+    setPage(1);
+  };
+
+  return (
+    <section
+      aria-label="Full NSE Securities Directory"
+      className="bg-[#111827] border border-[#1E293B] rounded-lg p-5 space-y-4"
+    >
+      {/* Header + Freshness Metrics */}
+      <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#1E293B]">
+        <div>
+          <h2 className="text-base font-semibold text-white">
+            All NSE Listed Securities Directory &amp; Screener
+          </h2>
+          <p className="text-xs text-[#94A3B8] mt-0.5">
+            Synced directly from official NSE Archives (Equities, ETFs &amp; latest Bhavcopy). Click any stock to load live Yahoo Finance multi-timeframe candles, technical indicators, news, and Backtest Lab.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRefreshUniverse}
+          disabled={loading}
+          className="h-8 px-3 text-xs font-medium text-[#E2E8F0] bg-[#0B111A] border border-[#1E293B] hover:border-[#38BDF8]/60 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+          {loading ? 'Syncing NSE Archives...' : 'Refresh NSE Directory'}
+        </button>
+      </div>
+
+      {/* Freshness & Breadth KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">Total NSE Securities</div>
+          <div className="text-base font-mono tabular-nums font-semibold text-white mt-0.5">
+            {universe ? universe.totalCount.toLocaleString('en-IN') : '—'}
+          </div>
+        </div>
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">Equities / ETFs</div>
+          <div className="text-base font-mono tabular-nums font-semibold text-white mt-0.5">
+            {universe
+              ? `${universe.equityCount.toLocaleString('en-IN')} / ${universe.etfCount.toLocaleString('en-IN')}`
+              : '—'}
+          </div>
+        </div>
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">NSE Session Date</div>
+          <div className="text-sm font-mono tabular-nums font-semibold text-[#38BDF8] mt-1">
+            {universe?.bhavcopyDate ?? 'Syncing...'}
+          </div>
+        </div>
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">Priced Today</div>
+          <div className="text-base font-mono tabular-nums font-semibold text-white mt-0.5">
+            {universe ? universe.pricedCount.toLocaleString('en-IN') : '—'}
+          </div>
+        </div>
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">Full-NSE Breadth</div>
+          <div className="text-sm font-mono tabular-nums font-semibold mt-1">
+            <span className="text-[#22C55E]">
+              {universe ? universe.advances.toLocaleString('en-IN') : '0'}↑
+            </span>
+            <span className="text-[#475569] mx-1.5">/</span>
+            <span className="text-[#EF4444]">
+              {universe ? universe.declines.toLocaleString('en-IN') : '0'}↓
+            </span>
+          </div>
+        </div>
+        <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
+          <div className="text-[11px] text-[#94A3B8]">Feed Source</div>
+          <div className="text-xs font-mono font-semibold text-[#22C55E] mt-1.5 truncate">
+            {universe?.source === 'NSE_ARCHIVES_LIVE' ? 'NSE Official Live' : 'Core Fallback'}
+          </div>
+        </div>
+      </div>
+
+      {/* Search, Quick Filters & Industry Selector */}
+      <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="relative flex-1 max-w-md">
+          <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => {
+              setSearch(e.target.value);
+              setPage(1);
+            }}
+            placeholder="Search symbol, company name, ETF, ISIN, or industry..."
+            aria-label="Search all NSE securities"
+            className="w-full h-9 pl-9 pr-3 text-xs bg-[#0B111A] border border-[#1E293B] focus:border-[#38BDF8] rounded-md text-white placeholder-[#64748B] focus:outline-none"
+          />
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md">
+            {QUICK_FILTERS.map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => {
+                  setQuickFilter(f.id);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                  quickFilter === f.id
+                    ? 'bg-[#2563EB] text-white'
+                    : 'text-[#94A3B8] hover:text-white'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+
+          <select
+            aria-label="Filter by NSE industry"
+            value={industry}
+            onChange={(e) => {
+              setIndustry(e.target.value);
+              setPage(1);
+            }}
+            className="h-9 px-2.5 text-xs bg-[#0B111A] border border-[#1E293B] rounded-md text-white focus:outline-none focus:border-[#38BDF8] max-w-[200px]"
+          >
+            <option value="ALL">All Industries</option>
+            {(universe?.industries ?? []).map((ind) => (
+              <option key={ind} value={ind}>
+                {ind}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* Results Count + Pagination Bar (Top) */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[#94A3B8]">
+        <span className="font-mono tabular-nums">
+          Showing{' '}
+          <strong className="text-white">
+            {filteredSecurities.length === 0 ? 0 : pageStart + 1}–
+            {Math.min(pageStart + PAGE_SIZE, filteredSecurities.length)}
+          </strong>{' '}
+          of <strong className="text-white">{filteredSecurities.length.toLocaleString('en-IN')}</strong>{' '}
+          matching NSE securities
+        </span>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={safePage <= 1}
+            onClick={() => setPage((p) => Math.max(1, p - 1))}
+            className="h-7 px-2 text-xs bg-[#0B111A] border border-[#1E293B] hover:border-[#334155] disabled:opacity-40 rounded text-[#CBD5E1] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            <ChevronLeft className="w-3.5 h-3.5" />
+            Prev
+          </button>
+          <span className="font-mono tabular-nums text-[11px] text-[#CBD5E1]">
+            Page {safePage} / {totalPages}
+          </span>
+          <button
+            type="button"
+            disabled={safePage >= totalPages}
+            onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+            className="h-7 px-2 text-xs bg-[#0B111A] border border-[#1E293B] hover:border-[#334155] disabled:opacity-40 rounded text-[#CBD5E1] inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+          >
+            Next
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Data Table */}
+      <div className="overflow-x-auto border border-[#1E293B] rounded-md">
+        <table className="w-full text-left border-collapse text-xs">
+          <thead className="bg-[#0B111A] border-b border-[#1E293B] text-[11px] text-[#94A3B8]">
+            <tr>
+              <th className="py-2.5 px-3">
+                <button
+                  type="button"
+                  onClick={() => handleSort('symbol')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  Symbol &amp; Company
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2">Series</th>
+              <th className="py-2.5 px-2">Industry</th>
+              <th className="py-2.5 px-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => handleSort('ltp')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  LTP (₹)
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => handleSort('changePct')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  1D %
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => handleSort('volume')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  Volume
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => handleSort('turnover')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  Turnover (₹Cr)
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-2 text-right">
+                <button
+                  type="button"
+                  onClick={() => handleSort('deliveryPct')}
+                  className="inline-flex items-center gap-1 hover:text-white"
+                >
+                  Deliv %
+                  <ArrowDownUp className="w-3 h-3 opacity-60" />
+                </button>
+              </th>
+              <th className="py-2.5 px-3 text-right">Analyze Live</th>
+            </tr>
+          </thead>
+
+          <tbody className="divide-y divide-[#1E293B]/70 font-mono tabular-nums">
+            {loading && !universe ? (
+              <tr>
+                <td colSpan={9} className="py-12 text-center text-[#94A3B8] font-sans">
+                  <Loader2 className="w-5 h-5 animate-spin inline-block mr-2 text-[#38BDF8]" />
+                  Downloading official NSE 2,700+ equity directory &amp; latest Bhavcopy...
+                </td>
+              </tr>
+            ) : pageRows.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="py-10 text-center text-[#94A3B8] font-sans">
+                  No NSE securities match your current search or filter.
+                </td>
+              </tr>
+            ) : (
+              pageRows.map((sec) => {
+                const live = liveQuotes[sec.symbol];
+                const ltp = live ? live.price : sec.ltp;
+                const chgPct = live ? live.changePct : sec.changePct;
+                const isBusy = loadingSymbol === sec.symbol;
+                const isLoaded = loadedSymbols.has(sec.symbol);
+
+                return (
+                  <tr
+                    key={sec.symbol}
+                    className="hover:bg-[#1E293B]/45 transition-colors"
+                  >
+                    <td className="py-2.5 px-3 font-sans max-w-[260px]">
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => onOpenSecurity(sec, 'chart')}
+                          className="font-mono font-semibold text-white hover:text-[#38BDF8] text-left"
+                        >
+                          {sec.symbol}
+                        </button>
+                        {sec.isFoCore && (
+                          <span className="text-[10px] font-mono text-[#38BDF8]">F&amp;O</span>
+                        )}
+                        {isLoaded && !sec.isFoCore && (
+                          <span className="text-[10px] font-mono text-[#22C55E]">LOADED</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-[#94A3B8] truncate" title={sec.name}>
+                        {sec.name}
+                      </div>
+                    </td>
+                    <td className="py-2.5 px-2 text-[#94A3B8] text-[11px] whitespace-nowrap">
+                      {sec.series}
+                    </td>
+                    <td
+                      className="py-2.5 px-2 font-sans text-[#CBD5E1] text-[11px] max-w-[165px] truncate"
+                      title={sec.industry}
+                    >
+                      {sec.industry}
+                    </td>
+                    <td className="py-2.5 px-2 text-right text-white font-semibold whitespace-nowrap">
+                      {ltp !== null
+                        ? `₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                        : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-2 text-right whitespace-nowrap font-medium ${
+                        chgPct === null
+                          ? 'text-[#64748B]'
+                          : chgPct >= 0
+                            ? 'text-[#22C55E]'
+                            : 'text-[#EF4444]'
+                      }`}
+                    >
+                      {chgPct !== null ? `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-2 text-right text-[#CBD5E1] whitespace-nowrap">
+                      {sec.volume !== null
+                        ? sec.volume >= 1_000_000
+                          ? `${(sec.volume / 1_000_000).toFixed(2)}M`
+                          : sec.volume >= 1_000
+                            ? `${(sec.volume / 1_000).toFixed(1)}K`
+                            : sec.volume.toLocaleString('en-IN')
+                        : '—'}
+                    </td>
+                    <td className="py-2.5 px-2 text-right text-[#CBD5E1] whitespace-nowrap">
+                      {sec.turnoverLakhs !== null
+                        ? `₹${(sec.turnoverLakhs / 100).toLocaleString('en-IN', {
+                            maximumFractionDigits: 1,
+                          })}`
+                        : '—'}
+                    </td>
+                    <td
+                      className={`py-2.5 px-2 text-right whitespace-nowrap ${
+                        sec.deliveryPct !== null && sec.deliveryPct >= 55
+                          ? 'text-[#38BDF8] font-semibold'
+                          : 'text-[#94A3B8]'
+                      }`}
+                    >
+                      {sec.deliveryPct !== null ? `${sec.deliveryPct.toFixed(1)}%` : '—'}
+                    </td>
+                    <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onOpenSecurity(sec, 'chart')}
+                          className="px-2.5 py-1 text-[11px] font-sans font-medium bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-white rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                        >
+                          {isBusy ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <LineChart className="w-3 h-3" />
+                          )}
+                          Chart
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onOpenSecurity(sec, 'backtest')}
+                          className="px-2 py-1 text-[11px] font-sans font-medium bg-[#0B111A] hover:bg-[#1E293B] border border-[#1E293B] text-[#CBD5E1] hover:text-white rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                          title="Load live history and run Backtest Lab on this NSE security"
+                        >
+                          <FlaskConical className="w-3 h-3" />
+                          Test
+                        </button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+};

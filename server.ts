@@ -1,5 +1,5 @@
 import http from 'http';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -12,6 +12,16 @@ import {
   SECTOR_BENCHMARK_SYMBOLS,
   getInstrumentMeta,
 } from './src/engine/nseUniverse';
+import {
+  NseFullUniversePayload,
+  NseUniverseSecurity,
+  assembleNseFullUniverse,
+  isValidNseSymbolFormat,
+  parseNseBhavcopyCsv,
+  parseNseEquityCsv,
+  parseNseEtfCsv,
+  parseNseIndustryCsv,
+} from './src/engine/nseFullUniverse';
 import { buildCompleteFallbackUniverse, generateFallbackSeries } from './src/engine/fallbackFeed';
 import {
   CustomStrategyRuleSet,
@@ -30,6 +40,13 @@ import {
   summarizeNewsSentiment,
 } from './src/engine/newsSentiment';
 import { MarketOverviewPayload, OhlcBar, SectorName } from './src/engine/types';
+import {
+  RRG_INDEX_DEFINITIONS,
+  RRG_INDEX_MAP,
+  RrgConstituentsApiPayload,
+  RrgSectorId,
+  RrgSectorsApiPayload,
+} from './src/engine/stockMojoRrg';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -206,6 +223,455 @@ async function fetchYahooCandles(
 
 let cachedOverview: { expiresAt: number; payload: MarketOverviewPayload } | null = null;
 
+// ==================== FULL NSE 2,700+ SECURITIES ARCHIVES SYNC ====================
+const NSE_ARCHIVES_HOST = 'https://nsearchives.nseindia.com';
+let cachedFullUniverse: { expiresAt: number; payload: NseFullUniversePayload } | null = null;
+let fullUniverseInFlight: Promise<NseFullUniversePayload> | null = null;
+const nseUniverseSymbolMap = new Map<string, NseUniverseSecurity>();
+
+async function fetchNseArchiveText(pathSuffix: string, timeoutMs = 9000): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${NSE_ARCHIVES_HOST}${pathSuffix}`, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/csv,text/plain,*/*',
+      },
+    });
+    if (!res.ok) return null;
+    const text = await res.text();
+    return text.length > 40 ? text : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchLatestNseBhavcopyCsv(): Promise<string | null> {
+  // Walk back up to 10 calendar days from current IST date to find the freshest official NSE session file
+  const nowIst = new Date(Date.now() + 5.5 * 3600_000);
+  for (let daysBack = 0; daysBack <= 10; daysBack++) {
+    const d = new Date(nowIst.getTime() - daysBack * 86_400_000);
+    const dd = String(d.getUTCDate()).padStart(2, '0');
+    const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+    const yyyy = d.getUTCFullYear();
+    const csv = await fetchNseArchiveText(
+      `/products/content/sec_bhavdata_full_${dd}${mm}${yyyy}.csv`,
+      7500
+    );
+    if (csv && csv.includes('PREV_CLOSE')) {
+      return csv;
+    }
+  }
+  return null;
+}
+
+async function fetchNseFullUniverse(forceRefresh = false): Promise<NseFullUniversePayload> {
+  const now = Date.now();
+  if (!forceRefresh && cachedFullUniverse && cachedFullUniverse.expiresAt > now) {
+    return cachedFullUniverse.payload;
+  }
+  if (!forceRefresh && fullUniverseInFlight) {
+    return fullUniverseInFlight;
+  }
+
+  const run = (async (): Promise<NseFullUniversePayload> => {
+    const [equityCsv, etfCsv, smeCsv, industryCsv, bhavCsv] = await Promise.all([
+      fetchNseArchiveText('/content/equities/EQUITY_L.csv', 10_000),
+      fetchNseArchiveText('/content/equities/eq_etfseclist.csv', 8000),
+      fetchNseArchiveText('/content/equities/SME_EQUITY_L.csv', 6000),
+      fetchNseArchiveText('/content/indices/ind_niftytotalmarket_list.csv', 8000),
+      fetchLatestNseBhavcopyCsv(),
+    ]);
+
+    const equities = equityCsv ? parseNseEquityCsv(equityCsv, 'EQ') : [];
+    const etfs = etfCsv ? parseNseEtfCsv(etfCsv) : [];
+    const sme = smeCsv ? parseNseEquityCsv(smeCsv, 'SME') : [];
+    const industryMap = industryCsv ? parseNseIndustryCsv(industryCsv) : new Map<string, string>();
+    const bhavParsed = bhavCsv
+      ? parseNseBhavcopyCsv(bhavCsv)
+      : { bhavcopyDate: null, rows: new Map() };
+
+    const isLive = equities.length >= 500 || bhavParsed.rows.size >= 500;
+
+    const payload = assembleNseFullUniverse({
+      equities,
+      etfs,
+      sme,
+      industryMap,
+      bhavcopyRows: bhavParsed.rows,
+      bhavcopyDate: bhavParsed.bhavcopyDate,
+      source: isLive ? 'NSE_ARCHIVES_LIVE' : 'CORE_FALLBACK',
+    });
+
+    nseUniverseSymbolMap.clear();
+    for (const sec of payload.securities) {
+      nseUniverseSymbolMap.set(sec.symbol, sec);
+    }
+
+    cachedFullUniverse = {
+      expiresAt: Date.now() + (isLive ? 15 * 60_000 : 60_000),
+      payload,
+    };
+
+    return payload;
+  })();
+
+  fullUniverseInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (fullUniverseInFlight === run) {
+      fullUniverseInFlight = null;
+    }
+  }
+}
+
+// ==================== STOCKMOJO 24-SECTOR RRG LIVE DATA & CONSTITUENT DRILL-DOWN ====================
+let cachedRrgSectors: { expiresAt: number; payload: RrgSectorsApiPayload } | null = null;
+let rrgSectorsInFlight: Promise<RrgSectorsApiPayload> | null = null;
+const cachedRrgConstituents = new Map<
+  RrgSectorId,
+  { expiresAt: number; payload: RrgConstituentsApiPayload }
+>();
+const rrgConstituentBarsCache = new Map<string, { expiresAt: number; bars: OhlcBar[] }>();
+
+function buildNormalizedCompositeBars(constituentBarLists: OhlcBar[][]): OhlcBar[] | null {
+  const validLists = constituentBarLists.filter((list) => list.length >= 40);
+  if (validLists.length < 3) return null;
+
+  // Map each stock's bars by ISO date and collect all trading dates
+  const stockMaps = validLists.map((bars) => {
+    const m = new Map<string, OhlcBar>();
+    for (const b of bars) m.set(b.time, b);
+    return m;
+  });
+
+  const dateCounts = new Map<string, { count: number; ts: number; vol: number }>();
+  for (const bars of validLists) {
+    for (const b of bars) {
+      const curr = dateCounts.get(b.time) ?? { count: 0, ts: b.timestamp, vol: 0 };
+      curr.count += 1;
+      curr.vol += b.volume;
+      dateCounts.set(b.time, curr);
+    }
+  }
+
+  // Require at least 60% of constituents on a given date to prevent thin-day noise
+  const minCount = Math.max(3, Math.ceil(validLists.length * 0.6));
+  const sortedDates = Array.from(dateCounts.entries())
+    .filter(([, agg]) => agg.count >= minCount)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+
+  if (sortedDates.length < 40) return null;
+
+  // Chain-compound equal-weighted daily returns (immune to individual constituent dropout on any date)
+  const out: OhlcBar[] = [];
+  let level = 100;
+
+  for (let i = 0; i < sortedDates.length; i++) {
+    const [time, meta] = sortedDates[i];
+    if (i === 0) {
+      out.push({
+        time,
+        timestamp: meta.ts,
+        open: 100,
+        high: 100.5,
+        low: 99.5,
+        close: 100,
+        volume: Math.round(meta.vol),
+      });
+      continue;
+    }
+
+    const prevTime = sortedDates[i - 1][0];
+    let retCloseSum = 0;
+    let retOpenSum = 0;
+    let retHighSum = 0;
+    let retLowSum = 0;
+    let matched = 0;
+
+    for (const m of stockMaps) {
+      const curr = m.get(time);
+      const prev = m.get(prevTime);
+      if (curr && prev && prev.close > 0 && curr.close > 0) {
+        retCloseSum += (curr.close - prev.close) / prev.close;
+        retOpenSum += (curr.open - prev.close) / prev.close;
+        retHighSum += (curr.high - prev.close) / prev.close;
+        retLowSum += (curr.low - prev.close) / prev.close;
+        matched++;
+      }
+    }
+
+    if (matched === 0) continue;
+    const prevLevel = level;
+    const avgCloseRet = retCloseSum / matched;
+    const avgOpenRet = retOpenSum / matched;
+    const avgHighRet = retHighSum / matched;
+    const avgLowRet = retLowSum / matched;
+
+    const open = Number((prevLevel * (1 + avgOpenRet)).toFixed(2));
+    const close = Number((prevLevel * (1 + avgCloseRet)).toFixed(2));
+    const high = Number(Math.max(open, close, prevLevel * (1 + avgHighRet)).toFixed(2));
+    const low = Number(Math.min(open, close, prevLevel * (1 + avgLowRet)).toFixed(2));
+    level = close;
+
+    out.push({
+      time,
+      timestamp: meta.ts,
+      open,
+      high,
+      low,
+      close,
+      volume: Math.round(meta.vol),
+    });
+  }
+
+  return out.length >= 40 ? out : null;
+}
+
+async function fetchCachedStockDailyBars(symbol: string): Promise<OhlcBar[] | null> {
+  const sym = symbol.toUpperCase().trim();
+  const cached = rrgConstituentBarsCache.get(sym);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.bars;
+  }
+  const bars = await fetchYahooCandles(`${sym}.NS`, '2y', '1d');
+  if (bars && bars.length >= 30) {
+    rrgConstituentBarsCache.set(sym, { expiresAt: Date.now() + 15 * 60_000, bars });
+    return bars;
+  }
+  return null;
+}
+
+async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsApiPayload> {
+  const now = Date.now();
+  if (!forceRefresh && cachedRrgSectors && cachedRrgSectors.expiresAt > now) {
+    return cachedRrgSectors.payload;
+  }
+  if (!forceRefresh && rrgSectorsInFlight) {
+    return rrgSectorsInFlight;
+  }
+
+  const run = (async (): Promise<RrgSectorsApiPayload> => {
+    const series: Record<string, OhlcBar[]> = {};
+    let liveCount = 0;
+
+    // 1. Fetch all direct Yahoo index/ETF feeds (22 of 25 indices) in fast bounded batches
+    const directDefs = RRG_INDEX_DEFINITIONS.filter((d) => Boolean(d.yahooSymbol));
+    for (let i = 0; i < directDefs.length; i += 8) {
+      const batch = directDefs.slice(i, i + 8);
+      await Promise.allSettled(
+        batch.map(async (def) => {
+          if (!def.yahooSymbol) return;
+          const bars = await fetchYahooCandles(def.yahooSymbol, '2y', '1d');
+          if (bars && bars.length >= 40) {
+            series[def.id] = bars;
+            liveCount++;
+          }
+        })
+      );
+    }
+
+    // 2. Synthesize live equal-normalized composites for indices without direct Yahoo tickers
+    //    (COMMODITIES, CONSR_DURBL, MEDIA) or any feed that transiently failed
+    const compositeDefs = RRG_INDEX_DEFINITIONS.filter((d) => !series[d.id]);
+    if (compositeDefs.length > 0 && liveCount > 0) {
+      const neededSymbols = new Set<string>();
+      for (const def of compositeDefs) {
+        for (const sym of def.fallbackConstituents.slice(0, 10)) {
+          neededSymbols.add(sym);
+        }
+      }
+
+      const fetchedStocks = new Map<string, OhlcBar[]>();
+      const symList = Array.from(neededSymbols);
+      for (let i = 0; i < symList.length; i += 8) {
+        const batch = symList.slice(i, i + 8);
+        await Promise.allSettled(
+          batch.map(async (sym) => {
+            const bars = await fetchCachedStockDailyBars(sym);
+            if (bars && bars.length >= 40) {
+              fetchedStocks.set(sym, bars);
+            }
+          })
+        );
+      }
+
+      for (const def of compositeDefs) {
+        const lists = def.fallbackConstituents
+          .slice(0, 10)
+          .map((sym) => fetchedStocks.get(sym))
+          .filter((b): b is OhlcBar[] => Boolean(b));
+        const composite = buildNormalizedCompositeBars(lists);
+        if (composite) {
+          series[def.id] = composite;
+          liveCount++;
+        }
+      }
+    }
+
+    // 3. Deterministic offline fallback ONLY if upstream Yahoo is unreachable
+    if (!series.NIFTY || liveCount < 10) {
+      for (const def of RRG_INDEX_DEFINITIONS) {
+        if (!series[def.id]) {
+          series[def.id] = generateFallbackSeries(
+            `RRG_${def.id}`,
+            def.id === 'NIFTY' ? 24800 : def.id === 'SENSEX' ? 81500 : 18500,
+            'Index',
+            480,
+            '1d'
+          );
+        }
+      }
+    }
+
+    const niftyBars = series.NIFTY ?? [];
+    const lastTradeDate =
+      niftyBars.length > 0
+        ? niftyBars[niftyBars.length - 1].time
+        : new Date().toISOString().slice(0, 10);
+
+    const payload: RrgSectorsApiPayload = {
+      source: liveCount >= 18 ? 'NSE_YAHOO_LIVE' : 'CACHED_FALLBACK',
+      asOf: new Date().toISOString(),
+      lastTradeDate,
+      series,
+      liveCount,
+    };
+
+    cachedRrgSectors = {
+      expiresAt: Date.now() + (liveCount >= 18 ? 15 * 60_000 : 60_000),
+      payload,
+    };
+
+    return payload;
+  })();
+
+  rrgSectorsInFlight = run;
+  try {
+    return await run;
+  } finally {
+    if (rrgSectorsInFlight === run) {
+      rrgSectorsInFlight = null;
+    }
+  }
+}
+
+async function fetchRrgConstituents(indexId: RrgSectorId): Promise<RrgConstituentsApiPayload> {
+  const cached = cachedRrgConstituents.get(indexId);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.payload;
+  }
+
+  const def = RRG_INDEX_MAP[indexId];
+  const symbols = def.fallbackConstituents.slice(0, 15);
+  const constituents: Array<{ symbol: string; name: string; bars: OhlcBar[] }> = [];
+
+  for (let i = 0; i < symbols.length; i += 8) {
+    const batch = symbols.slice(i, i + 8);
+    const settled = await Promise.allSettled(
+      batch.map(async (sym) => {
+        const bars = await fetchCachedStockDailyBars(sym);
+        if (bars && bars.length >= 30) {
+          const coreMeta = getInstrumentMeta(sym);
+          const univMeta = nseUniverseSymbolMap.get(sym);
+          return {
+            symbol: sym,
+            name: coreMeta?.name ?? univMeta?.name ?? sym,
+            bars,
+          };
+        }
+        return null;
+      })
+    );
+    for (const res of settled) {
+      if (res.status === 'fulfilled' && res.value) {
+        constituents.push(res.value);
+      }
+    }
+  }
+
+  // Fallback ONLY if live Yahoo fetch returned fewer than 3 constituents
+  if (constituents.length < 3) {
+    for (const sym of symbols.slice(0, 8)) {
+      if (constituents.some((c) => c.symbol === sym)) continue;
+      constituents.push({
+        symbol: sym,
+        name: getInstrumentMeta(sym)?.name ?? sym,
+        bars: generateFallbackSeries(sym, 1200, 'Index', 420, '1d'),
+      });
+    }
+  }
+
+  const payload: RrgConstituentsApiPayload = {
+    indexId,
+    indexLabel: def.fullName,
+    asOf: new Date().toISOString(),
+    constituents,
+  };
+
+  cachedRrgConstituents.set(indexId, {
+    expiresAt: Date.now() + 15 * 60_000,
+    payload,
+  });
+
+  return payload;
+}
+
+interface ResolvedNseInstrument {
+  symbol: string;
+  yahooSymbol: string;
+  name: string;
+  sector: SectorName;
+  basePrice: number;
+  lotSize: number;
+  strikeStep: number;
+}
+
+async function resolveAnyNseInstrument(rawSymbol: string): Promise<ResolvedNseInstrument | null> {
+  const symbol = rawSymbol.toUpperCase().trim();
+  if (!symbol) return null;
+
+  const core = getInstrumentMeta(symbol);
+  if (core) {
+    return {
+      symbol: core.symbol,
+      yahooSymbol: core.yahooSymbol,
+      name: core.name,
+      sector: core.sector,
+      basePrice: core.basePrice,
+      lotSize: core.lotSize,
+      strikeStep: core.strikeStep,
+    };
+  }
+
+  if (!isValidNseSymbolFormat(symbol)) return null;
+
+  if (nseUniverseSymbolMap.size === 0) {
+    await fetchNseFullUniverse(false);
+  }
+
+  const entry = nseUniverseSymbolMap.get(symbol);
+  if (!entry) return null;
+
+  const basePrice = entry.ltp && entry.ltp > 0 ? entry.ltp : 500;
+  const strikeStep = basePrice >= 5000 ? 100 : basePrice >= 1500 ? 50 : basePrice >= 400 ? 10 : 5;
+  return {
+    symbol: entry.symbol,
+    yahooSymbol: entry.yahooSymbol,
+    name: entry.name,
+    sector: entry.sector,
+    basePrice,
+    lotSize: entry.marketLot || 1,
+    strikeStep,
+  };
+}
+
 async function buildMarketOverview(forceRefresh = false): Promise<MarketOverviewPayload> {
   const now = Date.now();
   if (!forceRefresh && cachedOverview && cachedOverview.expiresAt > now) {
@@ -371,9 +837,49 @@ function seedQuotesFromOverview(payload: MarketOverviewPayload): void {
 
 type MarketLabUser = { id: string; role: 'user' | 'admin' };
 
+const MARKETLAB_ACCOUNTS = [
+  { id: 'Lenofs56@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER1_PASSWORD' },
+  { id: 'Roystonfernandes21@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER2_PASSWORD' },
+  { id: 'Admin', role: 'admin' as const, env: 'MARKETLAB_ADMIN_PASSWORD' },
+];
+
+// Ephemeral fallback ensures local/preview sessions work even before SESSION_SECRET is configured
+const EPHEMERAL_SESSION_SECRET = randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  const configured = process.env.SESSION_SECRET?.trim();
+  return configured && configured.length >= 16 ? configured : EPHEMERAL_SESSION_SECRET;
+}
+
+interface ClaimedPasswordHash {
+  salt: string;
+  hash: string;
+}
+
+const claimedPasswordHashes = new Map<string, ClaimedPasswordHash>();
+let firstRunSetupLocked = false;
+
+function hashPasswordScrypt(password: string, salt = randomBytes(16).toString('hex')): ClaimedPasswordHash {
+  const hash = scryptSync(password, salt, 64).toString('hex');
+  return { salt, hash };
+}
+
+function verifyClaimedPassword(password: string, stored: ClaimedPasswordHash | undefined): boolean {
+  if (!stored) return false;
+  const derived = scryptSync(password, stored.salt, 64);
+  const expected = Buffer.from(stored.hash, 'hex');
+  return derived.length === expected.length && timingSafeEqual(derived, expected);
+}
+
+function hasEnvPasswordsConfigured(): boolean {
+  return MARKETLAB_ACCOUNTS.some((acc) => {
+    const val = process.env[acc.env];
+    return typeof val === 'string' && val.trim().length > 0;
+  });
+}
+
 function createSessionToken(user: MarketLabUser): string {
-  const secret = process.env.SESSION_SECRET;
-  if (!secret) throw new Error('SESSION_SECRET is not configured');
+  const secret = getSessionSecret();
   const payload = Buffer.from(JSON.stringify({
     ...user,
     exp: Math.floor(Date.now() / 1000) + 60 * 60 * 24 * 7,
@@ -384,8 +890,7 @@ function createSessionToken(user: MarketLabUser): string {
 
 function verifySessionToken(token: string): MarketLabUser | null {
   try {
-    const secret = process.env.SESSION_SECRET;
-    if (!secret) return null;
+    const secret = getSessionSecret();
     const [payload, signature] = token.split('.');
     if (!payload || !signature) return null;
     const expected = createHmac('sha256', secret).update(payload).digest();
@@ -668,15 +1173,20 @@ async function startServer() {
           typeof parsed.focusSymbol === 'string'
         ) {
           const sym = parsed.focusSymbol.toUpperCase().trim();
-          if (ALLOWED_SYMBOLS.has(sym)) {
-            clientFocusMap.set(client, sym);
-            const ySym = symbolToYahoo.get(sym);
-            if (ySym) {
-              void fetchYahooLiveQuote(sym, ySym).then((tick) => {
-                if (tick && wss.clients.size > 0) emitTicks([tick]);
-              });
+          void resolveAnyNseInstrument(sym).then((resolved) => {
+            if (!resolved) return;
+            clientFocusMap.set(client, resolved.symbol);
+            if (!symbolToYahoo.has(resolved.symbol)) {
+              symbolToYahoo.set(resolved.symbol, resolved.yahooSymbol);
+              yahooToSymbol.set(resolved.yahooSymbol, resolved.symbol);
+              if (upstreamWs && upstreamWs.readyState === WebSocket.OPEN) {
+                upstreamWs.send(JSON.stringify({ subscribe: [resolved.yahooSymbol] }));
+              }
             }
-          }
+            void fetchYahooLiveQuote(resolved.symbol, resolved.yahooSymbol).then((tick) => {
+              if (tick && wss.clients.size > 0) emitTicks([tick]);
+            });
+          });
         }
       } catch {
         // Ignore malformed client frames
@@ -723,30 +1233,85 @@ async function startServer() {
 
   app.use(express.json({ limit: '256kb' }));
 
+  app.get('/api/auth/status', (_req, res) => {
+    const configuredViaEnv = hasEnvPasswordsConfigured();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      needsSetup: !configuredViaEnv && !firstRunSetupLocked,
+      configuredViaEnv,
+      accounts: MARKETLAB_ACCOUNTS.map((a) => ({ id: a.id, role: a.role })),
+    });
+  });
+
+  app.post('/api/auth/setup', (req, res) => {
+    if (hasEnvPasswordsConfigured() || firstRunSetupLocked) {
+      res.status(409).json({ error: 'Workspace credentials are already configured.' });
+      return;
+    }
+    const adminPassword = typeof req.body?.adminPassword === 'string' ? req.body.adminPassword : '';
+    const user1Password = typeof req.body?.user1Password === 'string' ? req.body.user1Password : '';
+    const user2Password = typeof req.body?.user2Password === 'string' ? req.body.user2Password : '';
+
+    if (adminPassword.length < 6) {
+      res.status(400).json({ error: 'Admin password must be at least 6 characters.' });
+      return;
+    }
+    if (user1Password && user1Password.length < 6) {
+      res.status(400).json({ error: 'User 1 password must be at least 6 characters if provided.' });
+      return;
+    }
+    if (user2Password && user2Password.length < 6) {
+      res.status(400).json({ error: 'User 2 password must be at least 6 characters if provided.' });
+      return;
+    }
+
+    claimedPasswordHashes.set('Admin', hashPasswordScrypt(adminPassword));
+    if (user1Password) {
+      claimedPasswordHashes.set('Lenofs56@gmail.com', hashPasswordScrypt(user1Password));
+    }
+    if (user2Password) {
+      claimedPasswordHashes.set('Roystonfernandes21@gmail.com', hashPasswordScrypt(user2Password));
+    }
+    firstRunSetupLocked = true;
+
+    const user: MarketLabUser = { id: 'Admin', role: 'admin' };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ token: createSessionToken(user), user });
+  });
+
   app.post('/api/auth/login', (req, res) => {
     const id = typeof req.body?.id === 'string' ? req.body.id.trim() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const accounts = [
-      { id: 'Lenofs56@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER1_PASSWORD' },
-      { id: 'Roystonfernandes21@gmail.com', role: 'user' as const, env: 'MARKETLAB_USER2_PASSWORD' },
-      { id: 'Admin', role: 'admin' as const, env: 'MARKETLAB_ADMIN_PASSWORD' },
-    ];
-    const account = accounts.find((entry) => entry.id.toLowerCase() === id.toLowerCase());
-    if (!account || !securePasswordMatch(password, process.env[account.env])) {
+    const account = MARKETLAB_ACCOUNTS.find((entry) => entry.id.toLowerCase() === id.toLowerCase());
+    if (!account) {
       res.status(401).json({ error: 'Invalid ID or password.' });
       return;
     }
-    try {
-      const user = { id: account.id, role: account.role };
-      res.setHeader('Cache-Control', 'no-store');
-      res.json({ token: createSessionToken(user), user });
-    } catch {
-      res.status(503).json({ error: 'Authentication is not configured on the server.' });
+
+    const envExpected = process.env[account.env];
+    const matched =
+      envExpected && envExpected.trim().length > 0
+        ? securePasswordMatch(password, envExpected)
+        : verifyClaimedPassword(password, claimedPasswordHashes.get(account.id));
+
+    if (!matched) {
+      res.status(401).json({ error: 'Invalid ID or password.' });
+      return;
     }
+
+    const user: MarketLabUser = { id: account.id, role: account.role };
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ token: createSessionToken(user), user });
   });
 
   app.use('/api', (req, res, next) => {
-    if (req.path === '/auth/login') return next();
+    if (
+      req.path === '/auth/login' ||
+      req.path === '/auth/status' ||
+      req.path === '/auth/setup'
+    ) {
+      return next();
+    }
     const header = req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : '';
     const user = verifySessionToken(token);
@@ -780,39 +1345,106 @@ async function startServer() {
     }
   });
 
-  // Individual allowlisted instrument candles endpoint supporting 1wk, 1d, 60m, 30m, 15m
-  const candleCache = new Map<string, { expiresAt: number; payload: { symbol: string; interval: string; source: string; candles: OhlcBar[] } }>();
+  // Live Full NSE Universe (2,700+ Listed Equities, ETFs & Official Latest Bhavcopy Snapshot)
+  app.get('/api/market/nse-universe', async (req, res) => {
+    try {
+      const force = req.query.refresh === '1';
+      const data = await fetchNseFullUniverse(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: 'Unable to load full NSE securities directory.' });
+    }
+  });
+
+  // StockMojo 24-Sector + NIFTY Benchmark Live RRG Daily Series
+  app.get('/api/market/rrg-sectors', async (req, res) => {
+    try {
+      const force = req.query.refresh === '1';
+      const data = await fetchRrgSectorsSeries(force);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: 'Unable to load NSE 24-sector RRG rotation series.' });
+    }
+  });
+
+  // Live Constituent Drill-Down Series for any of the 25 StockMojo Indices/Sectors
+  app.get('/api/market/rrg-constituents', async (req, res) => {
+    const rawId = typeof req.query.indexId === 'string' ? req.query.indexId.toUpperCase().trim() : '';
+    if (!rawId || !Object.prototype.hasOwnProperty.call(RRG_INDEX_MAP, rawId)) {
+      res.status(400).json({ error: 'Invalid NSE RRG index identifier requested.' });
+      return;
+    }
+    try {
+      const data = await fetchRrgConstituents(rawId as RrgSectorId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(data);
+    } catch {
+      res.status(500).json({ error: 'Unable to load constituent rotation series.' });
+    }
+  });
+
+  // Individual NSE instrument candles endpoint supporting ALL 2,700+ verified NSE securities across 1wk, 1d, 60m, 30m, 15m
+  const candleCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        symbol: string;
+        interval: string;
+        source: string;
+        candles: OhlcBar[];
+        meta?: {
+          name: string;
+          sector: SectorName;
+          lotSize: number;
+          strikeStep: number;
+          yahooSymbol: string;
+        };
+      };
+    }
+  >();
 
   app.get('/api/market/candles', async (req, res) => {
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.toUpperCase().trim() : '';
     const interval = typeof req.query.interval === 'string' ? req.query.interval.trim() : '1d';
 
-    if (!ALLOWED_SYMBOLS.has(symbol)) {
-      res.status(400).json({ error: 'Unsupported NSE symbol requested.' });
-      return;
-    }
     if (!ALLOWED_INTERVALS.has(interval)) {
       res.status(400).json({ error: 'Invalid chart interval parameter.' });
       return;
     }
 
-    const cacheKey = `${symbol}:${interval}`;
-    const cached = candleCache.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      res.json(cached.payload);
+    const meta = await resolveAnyNseInstrument(symbol);
+    if (!meta) {
+      res.status(400).json({ error: 'Unsupported NSE symbol requested.' });
       return;
     }
 
-    const meta = getInstrumentMeta(symbol);
-    if (!meta) {
-      res.status(404).json({ error: 'Instrument metadata not found.' });
+    const cacheKey = `${meta.symbol}:${interval}`;
+    const cached = candleCache.get(cacheKey);
+    const force = req.query.refresh === '1';
+    if (!force && cached && cached.expiresAt > Date.now()) {
+      res.json(cached.payload);
       return;
     }
 
     const range = INTERVAL_DEFAULT_RANGE[interval] ?? '2y';
     const live = await fetchYahooCandles(meta.yahooSymbol, range, interval);
     if (live) {
-      const payload = { symbol, interval, source: 'NSE_YAHOO_LIVE', candles: live };
+      const payload = {
+        symbol: meta.symbol,
+        interval,
+        source: 'NSE_YAHOO_LIVE',
+        candles: live,
+        meta: {
+          name: meta.name,
+          sector: meta.sector,
+          lotSize: meta.lotSize,
+          strikeStep: meta.strikeStep,
+          yahooSymbol: meta.yahooSymbol,
+        },
+      };
       candleCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
       res.json(payload);
       return;
@@ -821,11 +1453,23 @@ async function startServer() {
     const fallbackBars = generateFallbackSeries(
       meta.symbol,
       meta.basePrice,
-      meta.sector as SectorName,
+      meta.sector,
       220,
       interval as '1wk' | '1d' | '60m' | '30m' | '15m'
     );
-    const payload = { symbol, interval, source: 'CACHED_FALLBACK', candles: fallbackBars };
+    const payload = {
+      symbol: meta.symbol,
+      interval,
+      source: 'CACHED_FALLBACK',
+      candles: fallbackBars,
+      meta: {
+        name: meta.name,
+        sector: meta.sector,
+        lotSize: meta.lotSize,
+        strikeStep: meta.strikeStep,
+        yahooSymbol: meta.yahooSymbol,
+      },
+    };
     candleCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
     res.json(payload);
   });
@@ -978,18 +1622,19 @@ async function startServer() {
   }
 
   app.get('/api/market/news', async (req, res) => {
-    const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.toUpperCase().trim() : 'NIFTY';
-    if (!ALLOWED_SYMBOLS.has(symbol)) {
+    const symbolRaw = typeof req.query.symbol === 'string' ? req.query.symbol.toUpperCase().trim() : 'NIFTY';
+    const meta = await resolveAnyNseInstrument(symbolRaw);
+    if (!meta) {
       res.status(400).json({ error: 'Unsupported NSE symbol requested.' });
       return;
     }
+    const symbol = meta.symbol;
 
     const now = Date.now();
-    const meta = getInstrumentMeta(symbol);
     const stockQuery =
       symbol === 'NIFTY' || symbol === 'BANKNIFTY'
-        ? `${meta?.name ?? symbol} NSE India stock market`
-        : `${meta?.name ?? symbol} ${symbol} NSE share price stock news`;
+        ? `${meta.name} NSE India stock market`
+        : `${meta.name} ${symbol} NSE share price stock news`;
 
     const needNifty = !niftyNewsCache || niftyNewsCache.expiresAt <= now;
     const cachedStock = stockNewsCache.get(symbol);
@@ -1240,6 +1885,10 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`MarketLab NSE Terminal running on http://localhost:${PORT}`);
+    // Pre-warm the 2,700+ official NSE securities directory in background so first lookup is instant
+    void fetchNseFullUniverse(false).catch(() => {
+      // Non-fatal warmup fallback
+    });
   });
 }
 

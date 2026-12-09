@@ -576,22 +576,41 @@ export function calculateSectorRotation(
   const change1W = pct(sSlice, 5);
   const change1M = pct(sSlice, 21);
 
-  // Relative strength series = (sector / nifty)
+  // Relative strength series = 100 * (sector / nifty)
   const rsSeries: number[] = [];
   for (let i = 0; i < len; i++) {
-    rsSeries.push(nSlice[i].close > 0 ? sSlice[i].close / nSlice[i].close : 1);
+    rsSeries.push(nSlice[i].close > 0 ? (sSlice[i].close / nSlice[i].close) * 100 : 100);
   }
 
-  // Smooth RS over 10 bars vs 30-bar baseline
-  const ema10 = calculateEMA(rsSeries, 10);
-  const ema30 = calculateEMA(rsSeries, Math.min(30, Math.floor(len * 0.6)));
-  const curShort = ema10[last] ?? rsSeries[last];
-  const curLong = ema30[last] ?? rsSeries[Math.max(0, last - 20)];
-  const prevShort = ema10[Math.max(0, last - 5)] ?? rsSeries[Math.max(0, last - 5)];
+  // Exact JdK / StockMojo SMA-Ratio: RS-Ratio = 100 * SMA(RS, 10) / SMA(RS, 30)
+  const longWin = Math.min(30, Math.max(12, Math.floor(len * 0.55)));
+  const shortWin = Math.max(4, Math.min(10, Math.round(longWin / 3)));
+  const momWin = Math.min(10, Math.max(4, len - longWin));
 
-  // Normalize around 100
-  const rsRatio = round2(100 + ((curShort - curLong) / (curLong || 1)) * 180);
-  const rsMomentum = round2(100 + ((curShort - prevShort) / (prevShort || 1)) * 220);
+  const smaAt = (arr: number[], endIdx: number, win: number) => {
+    const start = Math.max(0, endIdx - win + 1);
+    let sum = 0;
+    let cnt = 0;
+    for (let j = start; j <= endIdx; j++) {
+      if (Number.isFinite(arr[j])) {
+        sum += arr[j];
+        cnt++;
+      }
+    }
+    return cnt > 0 ? sum / cnt : 100;
+  };
+
+  const ratioSeries: number[] = new Array(len).fill(Number.NaN);
+  for (let i = longWin - 1; i < len; i++) {
+    const s = smaAt(rsSeries, i, shortWin);
+    const l = smaAt(rsSeries, i, longWin);
+    ratioSeries[i] = l > 0 ? (s / l) * 100 : 100;
+  }
+
+  const latestRatio = Number.isFinite(ratioSeries[last]) ? ratioSeries[last] : 100;
+  const meanRatio = smaAt(ratioSeries, last, momWin);
+  const rsRatio = round2(latestRatio);
+  const rsMomentum = round2(meanRatio > 0 ? (latestRatio / meanRatio) * 100 : 100);
 
   let quadrant: RotationQuadrant = 'IMPROVING';
   if (rsRatio >= 100 && rsMomentum >= 100) quadrant = 'LEADING';
