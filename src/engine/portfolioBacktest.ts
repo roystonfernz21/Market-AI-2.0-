@@ -9,7 +9,7 @@ import {
   round2,
 } from './indicators';
 import { CustomStrategyRuleSet, resolveCustomSlTarget } from './customStrategy';
-import { getInstrumentMeta } from './nseUniverse';
+import { createDefaultInstrumentMeta, getInstrumentMeta } from './nseUniverse';
 import { runRoystonOrderFlow } from './roystonOrderFlow';
 import {
   aggregateDailyToWeekly,
@@ -1139,8 +1139,7 @@ export function runMultiYearPortfolioBacktest(
         const nextFeat = symMap?.get(nextDate);
         if (!feat || !nextFeat) continue;
 
-        const meta = getInstrumentMeta(sym);
-        if (!meta) continue;
+        const meta = getInstrumentMeta(sym) ?? createDefaultInstrumentMeta(sym, feat.bar.close);
 
         const secQuad = sectorMap.get(meta.sector)?.get(date) ?? 'IMPROVING';
         const price = feat.bar.close;
@@ -1520,7 +1519,9 @@ export function runMultiYearPortfolioBacktest(
 
       for (const cand of candidates.slice(0, slotsLeft)) {
         if (cash < 15_000) break;
-        const meta = getInstrumentMeta(cand.symbol)!;
+        const meta =
+          getInstrumentMeta(cand.symbol) ??
+          createDefaultInstrumentMeta(cand.symbol, cand.nextBar.open);
         const fillPrice =
           cand.direction === 'LONG'
             ? cand.nextBar.open * (1 + slippageFrac)

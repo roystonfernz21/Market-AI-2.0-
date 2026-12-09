@@ -1,5 +1,5 @@
 import { OptionContractValidation, RsiSafetyNetStatus, TradingAiRsiDivConfig } from '../tradingAiModules';
-import { OhlcBar, RotationQuadrant, SectorName } from '../types';
+import { InstrumentMeta, OhlcBar, RotationQuadrant, SectorName } from '../types';
 
 export type AlphaVerdict =
   | 'BUY CE'
@@ -708,6 +708,7 @@ export interface AlphaScannerUniverseInput {
   instruments: Record<string, OhlcBar[]>;
   sectorBenchmarks: Record<string, OhlcBar[]>;
   hourlyInstruments?: Record<string, OhlcBar[]>;
+  extraMetas?: InstrumentMeta[];
   asOf?: string;
   dataFeedMode?: 'LIVE_REALTIME' | 'DELAYED_POLL' | 'CACHED_FALLBACK';
 }

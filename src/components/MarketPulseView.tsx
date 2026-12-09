@@ -26,6 +26,7 @@ interface MarketPulseViewProps {
   onInspectSymbol: (symbol: string) => void;
   onOpenSectorRotation: () => void;
   onOpenAlphaScanner: () => void;
+  onOpenAllNseDirectory?: () => void;
 }
 
 function formatCr(val: number, signed = false): string {
@@ -159,6 +160,7 @@ export const MarketPulseView: React.FC<MarketPulseViewProps> = ({
   onInspectSymbol,
   onOpenSectorRotation,
   onOpenAlphaScanner,
+  onOpenAllNseDirectory,
 }) => {
   const [subView, setSubView] = useState<PulseSubView>('OVERVIEW');
   const [selectedSector, setSelectedSector] = useState<SectorName | 'ALL'>('ALL');
@@ -541,6 +543,116 @@ export const MarketPulseView: React.FC<MarketPulseViewProps> = ({
               </div>
             </div>
           </section>
+
+          {/* Full NSE 3,487 Listed Market Breadth & Official Movers */}
+          {pulse.fullNseBreadth && (
+            <section
+              aria-label="Full NSE Listed Market Breadth and Movers"
+              className="bg-[#111827] border border-[#1E293B] rounded-lg p-4 space-y-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#1E293B]">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    Full NSE Market Breadth &amp; Movers (
+                    {pulse.fullNseBreadth.totalCount.toLocaleString('en-IN')} Listed Securities)
+                  </h3>
+                  <p className="text-xs text-[#94A3B8] mt-0.5 font-mono tabular-nums">
+                    Advances:{' '}
+                    <span className="text-[#22C55E] font-semibold">
+                      {pulse.fullNseBreadth.advances.toLocaleString('en-IN')}↑
+                    </span>{' '}
+                    · Declines:{' '}
+                    <span className="text-[#EF4444] font-semibold">
+                      {pulse.fullNseBreadth.declines.toLocaleString('en-IN')}↓
+                    </span>{' '}
+                    ({pulse.fullNseBreadth.advancePct}% Adv) · High Delivery ≥55%:{' '}
+                    <span className="text-[#38BDF8]">
+                      {pulse.fullNseBreadth.highDeliveryCount.toLocaleString('en-IN')}
+                    </span>
+                    {pulse.fullNseBreadth.bhavcopyDate
+                      ? ` · Session ${pulse.fullNseBreadth.bhavcopyDate}`
+                      : ''}
+                  </p>
+                </div>
+
+                {onOpenAllNseDirectory && (
+                  <button
+                    type="button"
+                    onClick={onOpenAllNseDirectory}
+                    className="text-xs font-medium text-[#38BDF8] hover:text-white inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                  >
+                    Browse All {pulse.fullNseBreadth.totalCount.toLocaleString('en-IN')} NSE
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+                {(
+                  [
+                    {
+                      title: 'All-NSE Top Gainers',
+                      rows: pulse.fullNseBreadth.topGainers,
+                      accent: 'text-[#22C55E]',
+                      metric: (s: (typeof pulse.fullNseBreadth.topGainers)[number]) =>
+                        `${(s.changePct ?? 0) >= 0 ? '+' : ''}${(s.changePct ?? 0).toFixed(2)}%`,
+                    },
+                    {
+                      title: 'All-NSE Top Losers',
+                      rows: pulse.fullNseBreadth.topLosers,
+                      accent: 'text-[#EF4444]',
+                      metric: (s: (typeof pulse.fullNseBreadth.topLosers)[number]) =>
+                        `${(s.changePct ?? 0).toFixed(2)}%`,
+                    },
+                    {
+                      title: 'Top NSE Turnover (₹Cr)',
+                      rows: pulse.fullNseBreadth.topTurnover,
+                      accent: 'text-[#38BDF8]',
+                      metric: (s: (typeof pulse.fullNseBreadth.topTurnover)[number]) =>
+                        `₹${((s.turnoverLakhs ?? 0) / 100).toLocaleString('en-IN', { maximumFractionDigits: 0 })}Cr`,
+                    },
+                    {
+                      title: 'High Delivery ≥55% Leaders',
+                      rows: pulse.fullNseBreadth.highDeliveryLeaders,
+                      accent: 'text-[#A855F7]',
+                      metric: (s: (typeof pulse.fullNseBreadth.highDeliveryLeaders)[number]) =>
+                        `${(s.deliveryPct ?? 0).toFixed(0)}% Del`,
+                    },
+                  ] as const
+                ).map((bucket) => (
+                  <div
+                    key={bucket.title}
+                    className="bg-[#0B111A] border border-[#1E293B] rounded-md p-3 space-y-2"
+                  >
+                    <div className="text-xs font-semibold text-[#CBD5E1]">{bucket.title}</div>
+                    <div className="divide-y divide-[#1E293B]/60 text-xs font-mono tabular-nums">
+                      {bucket.rows.slice(0, 6).map((sec) => (
+                        <button
+                          key={sec.symbol}
+                          type="button"
+                          onClick={() => onInspectSymbol(sec.symbol)}
+                          className="w-full py-1.5 flex items-center justify-between gap-2 hover:bg-[#111827] px-1 -mx-1 rounded text-left"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-white">{sec.symbol}</span>
+                            <span className="block font-sans text-[10px] text-[#64748B] truncate">
+                              {sec.sector}
+                            </span>
+                          </div>
+                          <div className="text-right shrink-0">
+                            <div className={`font-semibold ${bucket.accent}`}>{bucket.metric(sec)}</div>
+                            <div className="text-[10px] text-[#94A3B8]">
+                              {sec.ltp !== null ? `₹${sec.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })}` : '—'}
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </section>
+          )}
         </div>
       )}
 

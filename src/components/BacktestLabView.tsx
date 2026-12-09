@@ -7,7 +7,9 @@ import {
 } from '../engine/alphaScanner';
 import { runSwingBacktest } from '../engine/backtest';
 import { CustomStrategyRuleSet } from '../engine/customStrategy';
-import { NSE_FO_UNIVERSE } from '../engine/nseUniverse';
+import { LiveQuoteTick } from '../engine/liveStream';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
+import { computeStrikeStep, getInstrumentMeta } from '../engine/nseUniverse';
 import {
   BacktestConfig,
   OhlcBar,
@@ -18,6 +20,7 @@ import {
 } from '../engine/types';
 import { AlphaBacktestPanel } from './alphaScanner/AlphaBacktestPanel';
 import { BacktestTradeChart } from './BacktestTradeChart';
+import { NseSymbolPicker } from './NseSymbolPicker';
 import { PortfolioBacktestPanel } from './PortfolioBacktestPanel';
 
 export type BacktestLabMode = 'SINGLE_STOCK' | 'PORTFOLIO' | 'ALPHA_VALIDATOR';
@@ -35,6 +38,11 @@ interface BacktestLabViewProps {
   savedStrategies?: CustomStrategyRuleSet[];
   selectedStrategyId?: string | null;
   onSelectStrategyId?: (id: string | null) => void;
+  fullUniverse?: NseFullUniversePayload | null;
+  loadedSymbols?: Set<string>;
+  liveQuotes?: Record<string, LiveQuoteTick>;
+  loadingSymbol?: string | null;
+  onLoadNseSecurity?: (sec: NseUniverseSecurity) => Promise<void> | void;
   onLogBacktest: (symbol: string, returnPct: number, trades: number, sharpe: number) => void;
 }
 
@@ -59,6 +67,11 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
   savedStrategies = [],
   selectedStrategyId = null,
   onSelectStrategyId,
+  fullUniverse = null,
+  loadedSymbols,
+  liveQuotes,
+  loadingSymbol = null,
+  onLoadNseSecurity,
   onLogBacktest,
 }) => {
   const [labMode, setLabMode] = useState<BacktestLabMode>(initialLabMode);
@@ -256,7 +269,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
   }, [timeframe, tfCandles, activeSignal]);
 
   const instrumentMeta = useMemo(
-    () => NSE_FO_UNIVERSE.find((m) => m.symbol === activeSignal?.symbol),
+    () => (activeSignal?.symbol ? getInstrumentMeta(activeSignal.symbol) : undefined),
     [activeSignal?.symbol]
   );
 
@@ -271,7 +284,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
       tradeMode,
       optionExecutionMode,
       lotSize: activeSignal.lotSize,
-      strikeStep: instrumentMeta?.strikeStep ?? 50,
+      strikeStep: instrumentMeta?.strikeStep ?? computeStrikeStep(activeSignal.ltp),
       initialCapital: Math.max(50_000, initialCapital),
       riskPerTradePct: Math.max(0.25, Math.min(5, riskPerTradePct)),
       slippageBps: Math.max(0, Math.min(50, slippageBps)),
@@ -544,6 +557,11 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
           onChangeSharedRewardRisk={setRewardRiskTarget}
           sharedCapital={initialCapital}
           onChangeSharedCapital={setInitialCapital}
+          fullUniverse={fullUniverse}
+          loadedSymbols={loadedSymbols}
+          liveQuotes={liveQuotes}
+          loadingSymbol={loadingSymbol}
+          onLoadNseSecurity={onLoadNseSecurity}
           onLogBacktest={onLogBacktest}
         />
       ) : (
@@ -691,22 +709,40 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
         )}
 
         <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-9 gap-3 text-xs">
-          <div>
+          <div className="col-span-2 sm:col-span-2 lg:col-span-2">
             <label htmlFor="bt-symbol" className="block text-[#94A3B8] mb-1">
-              Instrument
+              Instrument ({fullUniverse ? `${fullUniverse.totalCount.toLocaleString('en-IN')} NSE` : `${signals.length} Active`})
             </label>
-            <select
-              id="bt-symbol"
-              value={activeSignal.symbol}
-              onChange={(e) => setSymbol(e.target.value)}
-              className="w-full h-9 px-2.5 bg-[#0B111A] border border-[#1E293B] rounded-md text-white focus:outline-none focus:border-[#3B82F6]"
-            >
-              {signals.map((s) => (
-                <option key={s.symbol} value={s.symbol}>
-                  {s.symbol}
-                </option>
-              ))}
-            </select>
+            {fullUniverse && loadedSymbols && onLoadNseSecurity ? (
+              <NseSymbolPicker
+                universe={fullUniverse}
+                loadedSymbols={loadedSymbols}
+                liveQuotes={liveQuotes}
+                value={activeSignal.symbol}
+                loadingSymbol={loadingSymbol}
+                mode="select"
+                ariaLabel="Select any NSE security to backtest"
+                onSelectSecurity={(sec) => {
+                  setSymbol(sec.symbol);
+                  if (!loadedSymbols.has(sec.symbol)) {
+                    void onLoadNseSecurity(sec);
+                  }
+                }}
+              />
+            ) : (
+              <select
+                id="bt-symbol"
+                value={activeSignal.symbol}
+                onChange={(e) => setSymbol(e.target.value)}
+                className="w-full h-9 px-2.5 bg-[#0B111A] border border-[#1E293B] rounded-md text-white focus:outline-none focus:border-[#3B82F6]"
+              >
+                {signals.map((s) => (
+                  <option key={s.symbol} value={s.symbol}>
+                    {s.symbol}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div>

@@ -53,7 +53,13 @@ import {
   formatIstTimeMs,
   mergeTickBatch,
 } from './engine/liveStream';
-import { NSE_FO_UNIVERSE, SECTOR_BENCHMARK_SYMBOLS } from './engine/nseUniverse';
+import {
+  NSE_FO_UNIVERSE,
+  SECTOR_BENCHMARK_SYMBOLS,
+  computeStrikeStep,
+  registerDynamicInstrumentMeta,
+  registerNseUniverseDirectory,
+} from './engine/nseUniverse';
 import { MarketNewsPayload } from './engine/newsSentiment';
 import {
   analyzeInstrument,
@@ -90,14 +96,54 @@ import { StrategyStudioView } from './components/StrategyStudioView';
 import { AlphaScannerView } from './components/AlphaScannerView';
 import { AlphaStrategyConfigPanel } from './components/alphaScanner/AlphaStrategyConfigPanel';
 import { MarketPulseView } from './components/MarketPulseView';
-import { NseUniverseScreenerView } from './components/NseUniverseScreenerView';
+import {
+  NseSecurityDestination,
+  NseUniverseScreenerView,
+} from './components/NseUniverseScreenerView';
 import { buildMarketPulseSnapshot } from './engine/marketPulse';
 
 type NavTab = 'desk' | 'rotation' | 'strategies' | 'backtest' | 'portfolio';
 
 const APP_LOGO_URL = `${import.meta.env.BASE_URL}market-ai-logo.svg`;
+const BUNDLED_NSE_DIRECTORY_URL = `${import.meta.env.BASE_URL}nse-master-directory.json`;
 
 const STRATEGIES_STORAGE_KEY = 'marketlab_custom_strategies_v1';
+const CUSTOM_NSE_SYMBOLS_STORAGE_KEY = 'marketlab_custom_nse_symbols_v1';
+const CORE_FO_SYMBOL_SET = new Set(NSE_FO_UNIVERSE.map((m) => m.symbol));
+
+function loadSavedCustomNseSymbols(): string[] {
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_NSE_SYMBOLS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return Array.from(
+      new Set(
+        parsed
+          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+          .map((s) => s.toUpperCase().trim())
+          .filter((s) => !CORE_FO_SYMBOL_SET.has(s))
+      )
+    ).slice(0, 25);
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomNseSymbols(symbols: string[]): void {
+  try {
+    const clean = Array.from(
+      new Set(
+        symbols
+          .map((s) => s.toUpperCase().trim())
+          .filter((s) => s.length > 0 && !CORE_FO_SYMBOL_SET.has(s))
+      )
+    ).slice(0, 25);
+    window.localStorage.setItem(CUSTOM_NSE_SYMBOLS_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // Ignore storage quota error
+  }
+}
 
 function loadSavedStrategies(): CustomStrategyRuleSet[] {
   try {
@@ -157,8 +203,10 @@ export default function App() {
   const [rrgSectorsPayload, setRrgSectorsPayload] = useState<RrgSectorsApiPayload | null>(null);
   const [loadingRrgSectors, setLoadingRrgSectors] = useState(false);
   const [loadingDynamicSymbol, setLoadingDynamicSymbol] = useState<string | null>(null);
+  const [batchLoadingNse, setBatchLoadingNse] = useState(false);
   const [dynamicMetaMap, setDynamicMetaMap] = useState<Record<string, InstrumentMeta>>({});
   const dynamicInstrumentsRef = useRef<Record<string, OhlcBar[]>>({});
+  const hydratedSavedCustomRef = useRef(false);
   const [liveQuotes, setLiveQuotes] = useState<Record<string, LiveQuoteTick>>({});
   const [lastTickMs, setLastTickMs] = useState<number | null>(null);
   const [streamPaused, setStreamPaused] = useState(false);
@@ -409,17 +457,41 @@ export default function App() {
   const loadFullNseUniverse = useCallback(async (forceRefresh = false) => {
     setLoadingFullUniverse(true);
     try {
+      // 1. Instant local snapshot hydration (all 3,487 official NSE equities & ETFs)
+      // Ensures full NSE directory works immediately on Preview, Render, AND GitHub Pages
+      if (!forceRefresh) {
+        try {
+          const bundledRes = await fetch(BUNDLED_NSE_DIRECTORY_URL, { cache: 'default' });
+          const bundledCt = bundledRes.headers.get('content-type') ?? '';
+          if (bundledRes.ok && bundledCt.includes('application/json')) {
+            const bundled = (await bundledRes.json()) as NseFullUniversePayload;
+            if (Array.isArray(bundled?.securities) && bundled.securities.length >= 500) {
+              registerNseUniverseDirectory(bundled.securities);
+              setFullNseUniverse((prev) =>
+                prev && prev.securities.length >= bundled.securities.length && prev.source === 'NSE_ARCHIVES_LIVE'
+                  ? prev
+                  : bundled
+              );
+            }
+          }
+        } catch {
+          // Proceed to live backend endpoint
+        }
+      }
+
+      // 2. Live backend sync (upgrades prices/Bhavcopy when Render/Node API is reachable)
       const res = await apiFetch(
         apiUrl(forceRefresh ? '/api/market/nse-universe?refresh=1' : '/api/market/nse-universe')
       );
       const contentType = res.headers.get('content-type') ?? '';
       if (!res.ok || !contentType.includes('application/json')) return;
       const payload = (await res.json()) as NseFullUniversePayload;
-      if (Array.isArray(payload?.securities)) {
+      if (Array.isArray(payload?.securities) && payload.securities.length >= 500) {
+        registerNseUniverseDirectory(payload.securities);
         setFullNseUniverse(payload);
       }
     } catch {
-      // Keep previous universe snapshot if offline
+      // Keep bundled/previous full NSE snapshot if offline or backend throttled
     } finally {
       setLoadingFullUniverse(false);
     }
@@ -444,20 +516,85 @@ export default function App() {
     }
   }, []);
 
+  const navigateForDestination = useCallback(
+    (sym: string, destination: NseSecurityDestination | 'stay') => {
+      if (destination === 'stay') return;
+      setSelectedSymbol(sym);
+      if (destination === 'backtest') {
+        setBacktestInitialMode('SINGLE_STOCK');
+        setActiveTab('backtest');
+      } else if (destination === 'risk') {
+        setPortfolioSubTab('risk_positions');
+        setActiveTab('portfolio');
+      } else if (destination === 'alpha') {
+        setDeskSubTab('alpha');
+        setActiveTab('desk');
+      } else if (destination === 'strategy') {
+        setStrategySubTab('gemini_studio');
+        setActiveTab('strategies');
+      } else {
+        setActiveTab('desk');
+        setDeskSubTab('chart');
+      }
+    },
+    []
+  );
+
+  const registerLoadedCandlesIntoWorkspace = useCallback(
+    (
+      loadedItems: Array<{
+        symbol: string;
+        candles: OhlcBar[];
+        meta: InstrumentMeta;
+      }>
+    ) => {
+      if (loadedItems.length === 0) return;
+      const newInstrumentEntries: Record<string, OhlcBar[]> = {};
+      const newMetaEntries: Record<string, InstrumentMeta> = {};
+
+      for (const item of loadedItems) {
+        const sym = item.symbol.toUpperCase().trim();
+        dynamicInstrumentsRef.current[sym] = item.candles;
+        newInstrumentEntries[sym] = item.candles;
+        if (!CORE_FO_SYMBOL_SET.has(sym)) {
+          newMetaEntries[sym] = item.meta;
+          registerDynamicInstrumentMeta(item.meta);
+        }
+      }
+
+      if (Object.keys(newMetaEntries).length > 0) {
+        setDynamicMetaMap((prev) => {
+          const merged = { ...prev, ...newMetaEntries };
+          saveCustomNseSymbols(Object.keys(merged));
+          return merged;
+        });
+      }
+
+      setMarketData((prev) =>
+        prev
+          ? {
+              ...prev,
+              instruments: {
+                ...prev.instruments,
+                ...newInstrumentEntries,
+              },
+            }
+          : prev
+      );
+    },
+    []
+  );
+
   const openAnyNseSecurity = useCallback(
-    async (sec: NseUniverseSecurity, destination: 'chart' | 'backtest' = 'chart') => {
+    async (
+      sec: NseUniverseSecurity,
+      destination: NseSecurityDestination | 'stay' = 'chart'
+    ) => {
       const sym = sec.symbol.toUpperCase().trim();
       const alreadyLoaded = Boolean(marketData?.instruments?.[sym]?.length);
 
       if (alreadyLoaded) {
-        setSelectedSymbol(sym);
-        if (destination === 'backtest') {
-          setBacktestInitialMode('SINGLE_STOCK');
-          setActiveTab('backtest');
-        } else {
-          setActiveTab('desk');
-          setDeskSubTab('chart');
-        }
+        navigateForDestination(sym, destination);
         return;
       }
 
@@ -466,7 +603,10 @@ export default function App() {
         const res = await apiFetch(
           apiUrl(`/api/market/candles?symbol=${encodeURIComponent(sym)}&interval=1d`)
         );
-        if (!res.ok) throw new Error(`Unable to fetch live NSE candles for ${sym}`);
+        const contentType = res.headers.get('content-type') ?? '';
+        if (!res.ok || !contentType.includes('application/json')) {
+          throw new Error(`Unable to fetch live NSE candles for ${sym}`);
+        }
         const data = (await res.json()) as {
           symbol: string;
           candles?: OhlcBar[];
@@ -487,41 +627,22 @@ export default function App() {
             name: data.meta?.name ?? sec.name,
             sector: data.meta?.sector ?? sec.sector,
             lotSize: data.meta?.lotSize ?? Math.max(1, sec.marketLot),
-            strikeStep:
-              data.meta?.strikeStep ??
-              (latestClose >= 5000 ? 100 : latestClose >= 1500 ? 50 : latestClose >= 400 ? 10 : 5),
+            strikeStep: data.meta?.strikeStep ?? computeStrikeStep(latestClose),
             weightInPortfolio: 5,
             basePrice: latestClose,
           };
 
-          dynamicInstrumentsRef.current[sym] = data.candles;
-          setDynamicMetaMap((prev) => ({ ...prev, [sym]: meta }));
-          setMarketData((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  instruments: {
-                    ...prev.instruments,
-                    [sym]: data.candles as OhlcBar[],
-                  },
-                }
-              : prev
-          );
-          setSelectedSymbol(sym);
-          if (destination === 'backtest') {
-            setBacktestInitialMode('SINGLE_STOCK');
-            setActiveTab('backtest');
-          } else {
-            setActiveTab('desk');
-            setDeskSubTab('chart');
-          }
+          registerLoadedCandlesIntoWorkspace([{ symbol: sym, candles: data.candles, meta }]);
+          navigateForDestination(sym, destination);
           appendLog(
             'INFO',
             'DATA_FEED',
             sym,
-            `Loaded live 2Y NSE daily candles for ${sym} (${sec.name}) on demand.`,
+            `Loaded live 2Y NSE daily candles for ${sym} (${sec.name}) across all tools.`,
             { bars: data.candles.length, ltp: latestClose, sector: meta.sector }
           );
+        } else {
+          throw new Error(`Insufficient NSE candle history returned for ${sym}`);
         }
       } catch (err) {
         setErrorMsg(
@@ -531,8 +652,156 @@ export default function App() {
         setLoadingDynamicSymbol(null);
       }
     },
-    [marketData, appendLog]
+    [marketData, navigateForDestination, registerLoadedCandlesIntoWorkspace, appendLog]
   );
+
+  const batchLoadNseSecurities = useCallback(
+    async (secs: NseUniverseSecurity[]) => {
+      const pending = secs
+        .filter((s) => {
+          const sym = s.symbol.toUpperCase().trim();
+          return sym.length > 0 && !marketData?.instruments?.[sym]?.length;
+        })
+        .slice(0, 20);
+      if (pending.length === 0) return;
+
+      setBatchLoadingNse(true);
+      const secBySym = new Map(pending.map((s) => [s.symbol.toUpperCase().trim(), s]));
+      try {
+        const loadedItems: Array<{ symbol: string; candles: OhlcBar[]; meta: InstrumentMeta }> = [];
+
+        // Try new single-request batch endpoint first
+        let usedBatchApi = false;
+        try {
+          const res = await apiFetch(apiUrl('/api/market/candles-batch'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              symbols: pending.map((s) => s.symbol.toUpperCase().trim()),
+              interval: '1d',
+            }),
+          });
+          const ct = res.headers.get('content-type') ?? '';
+          if (res.ok && ct.includes('application/json')) {
+            const payload = (await res.json()) as {
+              results?: Record<
+                string,
+                {
+                  candles: OhlcBar[];
+                  meta?: {
+                    name: string;
+                    sector: SectorName;
+                    lotSize: number;
+                    strikeStep: number;
+                    yahooSymbol: string;
+                  };
+                }
+              >;
+            };
+            if (payload.results && Object.keys(payload.results).length > 0) {
+              usedBatchApi = true;
+              for (const [sym, entry] of Object.entries(payload.results)) {
+                if (!Array.isArray(entry.candles) || entry.candles.length < 30) continue;
+                const sec = secBySym.get(sym);
+                const latestClose = entry.candles[entry.candles.length - 1].close;
+                loadedItems.push({
+                  symbol: sym,
+                  candles: entry.candles,
+                  meta: {
+                    symbol: sym,
+                    yahooSymbol: entry.meta?.yahooSymbol ?? sec?.yahooSymbol ?? `${sym}.NS`,
+                    name: entry.meta?.name ?? sec?.name ?? sym,
+                    sector: entry.meta?.sector ?? sec?.sector ?? 'Index',
+                    lotSize: entry.meta?.lotSize ?? Math.max(1, sec?.marketLot ?? 1),
+                    strikeStep: entry.meta?.strikeStep ?? computeStrikeStep(latestClose),
+                    weightInPortfolio: 5,
+                    basePrice: latestClose,
+                  },
+                });
+              }
+            }
+          }
+        } catch {
+          // Fall back to parallel individual /api/market/candles calls
+        }
+
+        if (!usedBatchApi) {
+          const settled = await Promise.all(
+            pending.slice(0, 10).map(async (sec) => {
+              const sym = sec.symbol.toUpperCase().trim();
+              try {
+                const res = await apiFetch(
+                  apiUrl(`/api/market/candles?symbol=${encodeURIComponent(sym)}&interval=1d`)
+                );
+                const ct = res.headers.get('content-type') ?? '';
+                if (!res.ok || !ct.includes('application/json')) return null;
+                const data = (await res.json()) as {
+                  candles?: OhlcBar[];
+                  meta?: {
+                    name: string;
+                    sector: SectorName;
+                    lotSize: number;
+                    strikeStep: number;
+                    yahooSymbol: string;
+                  };
+                };
+                if (!Array.isArray(data.candles) || data.candles.length < 30) return null;
+                const latestClose = data.candles[data.candles.length - 1].close;
+                return {
+                  symbol: sym,
+                  candles: data.candles,
+                  meta: {
+                    symbol: sym,
+                    yahooSymbol: data.meta?.yahooSymbol ?? sec.yahooSymbol,
+                    name: data.meta?.name ?? sec.name,
+                    sector: data.meta?.sector ?? sec.sector,
+                    lotSize: data.meta?.lotSize ?? Math.max(1, sec.marketLot),
+                    strikeStep: data.meta?.strikeStep ?? computeStrikeStep(latestClose),
+                    weightInPortfolio: 5,
+                    basePrice: latestClose,
+                  },
+                };
+              } catch {
+                return null;
+              }
+            })
+          );
+          for (const item of settled) {
+            if (item) loadedItems.push(item);
+          }
+        }
+
+        if (loadedItems.length > 0) {
+          registerLoadedCandlesIntoWorkspace(loadedItems);
+          appendLog(
+            'INFO',
+            'DATA_FEED',
+            'NSE_BATCH',
+            `Batch-loaded ${loadedItems.length} NSE stocks into Signals, Alpha Scanner, Backtest, Strategy & Risk tools.`,
+            { count: loadedItems.length, symbols: loadedItems.map((i) => i.symbol).join(', ') }
+          );
+        }
+      } finally {
+        setBatchLoadingNse(false);
+      }
+    },
+    [marketData, registerLoadedCandlesIntoWorkspace, appendLog]
+  );
+
+  // Auto-rehydrate user's previously loaded custom NSE stocks once baseline data & directory are ready
+  useEffect(() => {
+    if (hydratedSavedCustomRef.current || !marketData || !fullNseUniverse) return;
+    hydratedSavedCustomRef.current = true;
+    const savedSyms = loadSavedCustomNseSymbols();
+    if (savedSyms.length === 0) return;
+    const bySym = new Map(fullNseUniverse.securities.map((s) => [s.symbol, s]));
+    const secs = savedSyms
+      .map((sym) => bySym.get(sym))
+      .filter((s): s is NseUniverseSecurity => Boolean(s));
+    if (secs.length > 0) {
+      void batchLoadNseSecurities(secs);
+    }
+  }, [marketData, fullNseUniverse, batchLoadNseSecurities]);
 
   const inspectAnySymbol = useCallback(
     (rawSymbol: string) => {
@@ -730,12 +999,75 @@ export default function App() {
     }
   }, [selectedSymbol]);
 
+  const dynamicMetasList = useMemo(() => Object.values(dynamicMetaMap), [dynamicMetaMap]);
+
+  const loadedSymbolsSet = useMemo(
+    () => new Set(Object.keys(marketData?.instruments ?? {})),
+    [marketData?.instruments]
+  );
+
+  // Merge live WebSocket quotes & loaded Yahoo candle closes into the 3,487 NSE directory so every tool stays in sync
+  const linkedNseUniverse = useMemo<NseFullUniversePayload | null>(() => {
+    if (!fullNseUniverse) return null;
+    const instruments = marketData?.instruments;
+    const hasQuotes = Object.keys(liveQuotes).length > 0;
+    if (!instruments && !hasQuotes) return fullNseUniverse;
+
+    let changed = false;
+    const mergedSecurities = fullNseUniverse.securities.map((sec) => {
+      const tick = liveQuotes[sec.symbol];
+      if (tick && Number.isFinite(tick.price) && tick.price > 0) {
+        changed = true;
+        return {
+          ...sec,
+          ltp: tick.price,
+          change: Number((tick.price - tick.prevClose).toFixed(2)),
+          changePct: tick.changePct,
+          prevClose: tick.prevClose > 0 ? tick.prevClose : sec.prevClose,
+          high: tick.dayHigh && tick.dayHigh > 0 ? tick.dayHigh : sec.high,
+          low: tick.dayLow && tick.dayLow > 0 ? tick.dayLow : sec.low,
+          volume: tick.dayVolume && tick.dayVolume > 0 ? tick.dayVolume : sec.volume,
+        };
+      }
+      const bars = instruments?.[sec.symbol];
+      if (bars && bars.length >= 2) {
+        const last = bars[bars.length - 1];
+        const prev = bars[bars.length - 2];
+        if (last.close > 0) {
+          const chg = Number((last.close - prev.close).toFixed(2));
+          const chgPct =
+            prev.close > 0 ? Number((((last.close - prev.close) / prev.close) * 100).toFixed(2)) : 0;
+          changed = true;
+          return {
+            ...sec,
+            ltp: last.close,
+            prevClose: prev.close,
+            open: last.open,
+            high: last.high,
+            low: last.low,
+            change: chg,
+            changePct: chgPct,
+            volume: last.volume > 0 ? last.volume : sec.volume,
+          };
+        }
+      }
+      return sec;
+    });
+
+    if (!changed) return fullNseUniverse;
+    return {
+      ...fullNseUniverse,
+      securities: mergedSecurities,
+    };
+  }, [fullNseUniverse, marketData?.instruments, liveQuotes]);
+
   // Derive Sector Rotation + Base Multi-Factor Trade Signals whenever market data refreshes
   const { sectorMetrics, baseSignals } = useMemo(() => {
     if (!marketData) {
       return { sectorMetrics: [] as SectorRotationMetric[], baseSignals: [] as TradeSignal[] };
     }
 
+    const allActiveMetas: InstrumentMeta[] = [...NSE_FO_UNIVERSE, ...dynamicMetasList];
     const niftyBars = marketData.instruments['NIFTY'] ?? [];
     const sectorList: SectorRotationMetric[] = [];
     const sectorMap = new Map<SectorName, SectorRotationMetric>();
@@ -744,7 +1076,7 @@ export default function App() {
     for (const sector of sectors) {
       const benchBars = marketData.sectorBenchmarks[sector];
       const benchSymbol = SECTOR_BENCHMARK_SYMBOLS[sector] ?? '^NSEI';
-      const constituents = NSE_FO_UNIVERSE.filter((m) => m.sector === sector);
+      const constituents = allActiveMetas.filter((m) => m.sector === sector);
 
       // Find top 1D performer in sector
       let leader = constituents[0]?.symbol ?? 'NIFTY';
@@ -777,10 +1109,6 @@ export default function App() {
       }
     }
 
-    const allActiveMetas: InstrumentMeta[] = [
-      ...NSE_FO_UNIVERSE,
-      ...Object.values(dynamicMetaMap),
-    ];
     const computedSignals: TradeSignal[] = [];
     for (const meta of allActiveMetas) {
       const bars = marketData.instruments[meta.symbol];
@@ -796,12 +1124,13 @@ export default function App() {
       sectorMetrics: sectorList.sort((a, b) => b.rsRatio - a.rsRatio),
       baseSignals: rankedSignals,
     };
-  }, [marketData, dynamicMetaMap]);
+  }, [marketData, dynamicMetasList]);
 
   const alphaUniverseInput = useMemo(
     () => ({
       instruments: marketData?.instruments ?? {},
       sectorBenchmarks: marketData?.sectorBenchmarks ?? {},
+      extraMetas: dynamicMetasList,
       hourlyInstruments:
         activeHourlyCandles && activeHourlyCandles.length >= 25
           ? { [selectedSymbol]: activeHourlyCandles }
@@ -815,7 +1144,7 @@ export default function App() {
             : 'DELAYED_POLL'
       ) as 'LIVE_REALTIME' | 'DELAYED_POLL' | 'CACHED_FALLBACK',
     }),
-    [marketData, activeHourlyCandles, selectedSymbol, lastTickMs, streamPaused]
+    [marketData, dynamicMetasList, activeHourlyCandles, selectedSymbol, lastTickMs, streamPaused]
   );
 
   // Run full 18-Step NSE Alpha Scanner pipeline whenever data or config updates
@@ -887,16 +1216,16 @@ export default function App() {
 
   const topUniverseSearchResults = useMemo(() => {
     const q = topSearchQuery.trim();
-    if (!q || !fullNseUniverse) return [];
+    if (!q || !linkedNseUniverse) return [];
     const loadedSet = new Set(signals.map((s) => s.symbol));
-    return filterAndSortNseUniverse(fullNseUniverse.securities, {
+    return filterAndSortNseUniverse(linkedNseUniverse.securities, {
       search: q,
       sortBy: 'turnover',
       sortDir: 'desc',
     })
       .filter((sec) => !loadedSet.has(sec.symbol))
       .slice(0, 8);
-  }, [topSearchQuery, fullNseUniverse, signals]);
+  }, [topSearchQuery, linkedNseUniverse, signals]);
 
   const workspaceShortcuts = useMemo(() => {
     const all = [
@@ -989,7 +1318,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [topSearchOpen]);
 
-  // Real-time Market Pulse Intelligence Snapshot
+  // Real-time Market Pulse Intelligence Snapshot (linked with full 3,487 NSE directory + dynamically loaded stocks)
   const marketPulse = useMemo(() => {
     if (!marketData) return null;
     return buildMarketPulseSnapshot({
@@ -997,8 +1326,10 @@ export default function App() {
       signals,
       sectors: sectorMetrics,
       liveQuotes,
+      extraMetas: dynamicMetasList,
+      fullUniverse: linkedNseUniverse,
     });
-  }, [marketData, signals, sectorMetrics, liveQuotes]);
+  }, [marketData, signals, sectorMetrics, liveQuotes, dynamicMetasList, linkedNseUniverse]);
 
   // Seed initial paper positions and initial signal logs once after first data load
   const [seeded, setSeeded] = useState(false);
@@ -1651,7 +1982,10 @@ export default function App() {
             <div className="text-[11px] text-[#64748B] font-mono tabular-nums space-y-0.5 pt-1 border-t border-[#1E293B]/70">
               <div className="text-[#94A3B8]">
                 {marketData?.source === 'NSE_YAHOO_LIVE' ? 'Live NSE Feed' : 'NSE Cached Feed'} ·{' '}
-                {NSE_FO_UNIVERSE.length} F&amp;O
+                {NSE_FO_UNIVERSE.length + dynamicMetasList.length} Active
+                {linkedNseUniverse
+                  ? ` / ${linkedNseUniverse.totalCount.toLocaleString('en-IN')} NSE`
+                  : ''}
               </div>
               {displayUpdateTime && <div>Updated {displayUpdateTime}</div>}
             </div>
@@ -2261,21 +2595,22 @@ export default function App() {
                   {deskSubTab === 'pulse' && marketPulse ? (
                     <MarketPulseView
                       pulse={marketPulse}
-                      onInspectSymbol={(sym) => {
-                        setSelectedSymbol(sym);
-                        setDeskSubTab('chart');
-                      }}
+                      onInspectSymbol={inspectAnySymbol}
                       onOpenSectorRotation={() => setActiveTab('rotation')}
                       onOpenAlphaScanner={() => setDeskSubTab('alpha')}
+                      onOpenAllNseDirectory={() => setDeskSubTab('universe')}
                     />
                   ) : deskSubTab === 'universe' ? (
                     <NseUniverseScreenerView
-                      universe={fullNseUniverse}
+                      universe={linkedNseUniverse}
                       loading={loadingFullUniverse}
                       loadingSymbol={loadingDynamicSymbol}
-                      loadedSymbols={new Set(Object.keys(marketData?.instruments ?? {}))}
+                      batchLoading={batchLoadingNse}
+                      loadedSymbols={loadedSymbolsSet}
                       liveQuotes={liveQuotes}
+                      signals={signals}
                       onRefreshUniverse={() => void loadFullNseUniverse(true)}
+                      onBatchLoadSecurities={(secs) => void batchLoadNseSecurities(secs)}
                       onOpenSecurity={(sec, destination) => void openAnyNseSecurity(sec, destination)}
                     />
                   ) : deskSubTab === 'chart' ? (
@@ -2304,9 +2639,12 @@ export default function App() {
                       <SignalsTableView
                         signals={signals}
                         liveQuotes={liveQuotes}
+                        fullUniverse={linkedNseUniverse}
+                        loadingSymbol={loadingDynamicSymbol}
                         selectedSymbol={activeSignal.symbol}
                         tradeMode={tradeMode}
                         onSelectSymbol={(sym) => setSelectedSymbol(sym)}
+                        onLoadNseSecurity={(sec) => void openAnyNseSecurity(sec, 'chart')}
                       />
                     </>
                   ) : (
@@ -2319,6 +2657,11 @@ export default function App() {
                       }
                       lastUpdateDisplay={displayUpdateTime}
                       openPositionsCount={liveOpenPositions.length}
+                      fullUniverse={linkedNseUniverse}
+                      loadedSymbols={loadedSymbolsSet}
+                      liveQuotes={liveQuotes}
+                      loadingSymbol={loadingDynamicSymbol}
+                      onAddNseStockToScanner={(sec) => void openAnyNseSecurity(sec, 'stay')}
                       onActivateAsSignalsStrategy={() => {
                         setActiveSignalStrategyId(`${ALPHA_PRESET_STRATEGY_PREFIX}${alphaConfig.id}`);
                         setDeskSubTab('chart');
@@ -2337,10 +2680,7 @@ export default function App() {
                         setPortfolioSubTab('risk_positions');
                         setActiveTab('portfolio');
                       }}
-                      onInspectSymbolOnChart={(sym) => {
-                        setSelectedSymbol(sym);
-                        setDeskSubTab('chart');
-                      }}
+                      onInspectSymbolOnChart={inspectAnySymbol}
                       onTrackPaperRecommendation={handleTrackAlphaRecommendation}
                     />
                   )}
@@ -2358,7 +2698,9 @@ export default function App() {
                   rrgPayload={rrgSectorsPayload}
                   loadingRrg={loadingRrgSectors}
                   onRefreshRrg={() => void loadRrgSectors(true)}
+                  fullUniverse={linkedNseUniverse}
                   onInspectSymbol={inspectAnySymbol}
+                  onOpenSecurity={(sec) => void openAnyNseSecurity(sec, 'chart')}
                 />
               )}
 
@@ -2432,6 +2774,11 @@ export default function App() {
                       activeStrategyId={activeSignalStrategyId}
                       baseSignals={baseSignals}
                       sectorMetrics={sectorMetrics}
+                      fullUniverse={linkedNseUniverse}
+                      loadedSymbols={loadedSymbolsSet}
+                      liveQuotes={liveQuotes}
+                      loadingSymbol={loadingDynamicSymbol}
+                      onAddNseStockToPreview={(sec) => void openAnyNseSecurity(sec, 'stay')}
                       onSaveStrategy={handleSaveStrategy}
                       onDeleteStrategy={handleDeleteStrategy}
                       onActivateForSignals={(id) => {
@@ -2464,6 +2811,11 @@ export default function App() {
                   savedStrategies={allBacktestStrategies}
                   selectedStrategyId={backtestStrategyId}
                   onSelectStrategyId={setBacktestStrategyId}
+                  fullUniverse={linkedNseUniverse}
+                  loadedSymbols={loadedSymbolsSet}
+                  liveQuotes={liveQuotes}
+                  loadingSymbol={loadingDynamicSymbol}
+                  onLoadNseSecurity={(sec) => openAnyNseSecurity(sec, 'stay')}
                   onLogBacktest={(sym, ret, trades, sharpe) =>
                     appendLog(
                       'INFO',
@@ -2529,11 +2881,11 @@ export default function App() {
                       liveQuotes={liveQuotes}
                       selectedSymbol={selectedSymbol}
                       onSelectSymbol={(sym) => setSelectedSymbol(sym)}
-                      onInspectSymbol={(sym) => {
-                        setSelectedSymbol(sym);
-                        setDeskSubTab('chart');
-                        setActiveTab('desk');
-                      }}
+                      onInspectSymbol={inspectAnySymbol}
+                      fullUniverse={linkedNseUniverse}
+                      loadedSymbols={loadedSymbolsSet}
+                      loadingSymbol={loadingDynamicSymbol}
+                      onLoadNseSecurity={(sec) => openAnyNseSecurity(sec, 'risk')}
                       tradeMode={tradeMode}
                       onChangeTradeMode={setTradeMode}
                       riskProfile={riskProfile}

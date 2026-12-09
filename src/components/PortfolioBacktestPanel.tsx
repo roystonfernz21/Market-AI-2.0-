@@ -1,6 +1,8 @@
 import { apiFetch, apiUrl } from '../engine/api';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CustomStrategyRuleSet } from '../engine/customStrategy';
+import { LiveQuoteTick } from '../engine/liveStream';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
 import {
   DailyPortfolioAction,
   PortfolioBacktestConfig,
@@ -8,6 +10,7 @@ import {
   runMultiYearPortfolioBacktest,
 } from '../engine/portfolioBacktest';
 import { OhlcBar, OptionExecutionMode, TradeMode } from '../engine/types';
+import { NseSymbolPicker } from './NseSymbolPicker';
 import { PortfolioTradeInspectorModal } from './PortfolioTradeInspectorModal';
 
 interface PortfolioBacktestPanelProps {
@@ -30,6 +33,11 @@ interface PortfolioBacktestPanelProps {
   onChangeSharedRewardRisk?: (v: number) => void;
   sharedCapital?: number;
   onChangeSharedCapital?: (v: number) => void;
+  fullUniverse?: NseFullUniversePayload | null;
+  loadedSymbols?: Set<string>;
+  liveQuotes?: Record<string, LiveQuoteTick>;
+  loadingSymbol?: string | null;
+  onLoadNseSecurity?: (sec: NseUniverseSecurity) => Promise<void> | void;
   onLogBacktest: (label: string, returnPct: number, trades: number, sharpe: number) => void;
 }
 
@@ -71,6 +79,11 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
   onChangeSharedRewardRisk,
   sharedCapital,
   onChangeSharedCapital,
+  fullUniverse = null,
+  loadedSymbols,
+  liveQuotes,
+  loadingSymbol = null,
+  onLoadNseSecurity,
   onLogBacktest,
 }) => {
   const [years, setYears] = useState<1 | 2 | 3 | 5>(3);
@@ -155,7 +168,18 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
     };
   }, [years]);
 
-  const activeInstruments = historyData?.instruments ?? fallbackInstruments;
+  // Merge multi-year core portfolio history with ALL dynamically loaded NSE stocks in the workspace
+  const activeInstruments = useMemo(() => {
+    const merged: Record<string, OhlcBar[]> = { ...fallbackInstruments };
+    if (historyData?.instruments) {
+      for (const [sym, bars] of Object.entries(historyData.instruments)) {
+        if (bars && bars.length >= 30) {
+          merged[sym] = bars;
+        }
+      }
+    }
+    return merged;
+  }, [historyData?.instruments, fallbackInstruments]);
   const activeSectors = historyData?.sectorBenchmarks ?? fallbackSectors;
 
   const result = useMemo(() => {
@@ -285,13 +309,30 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
         className="bg-[#111827] border border-[#1E293B] rounded-lg p-5 space-y-4"
       >
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#1E293B]">
-          <div>
-            <h2 className="text-base font-semibold text-white">
-              Multi-Year Budget Portfolio Backtester &amp; Factor Attribution
-            </h2>
-            <p className="text-xs text-[#94A3B8] mt-0.5">
-              Allocates your budget daily into the top-ranked NSE F&amp;O setups across {result.symbolsTested} stocks, tracks daily buys/sells, and ranks which indicators actually drove returns
-            </p>
+          <div className="flex flex-wrap items-center gap-3 flex-1 justify-between">
+            <div>
+              <h2 className="text-base font-semibold text-white">
+                Multi-Year Budget Portfolio Backtester &amp; Factor Attribution
+              </h2>
+              <p className="text-xs text-[#94A3B8] mt-0.5">
+                Allocates your budget daily into top-ranked setups across {result.symbolsTested} active NSE stocks (F&amp;O + any added from {fullUniverse ? fullUniverse.totalCount.toLocaleString('en-IN') : '3,400+'} NSE directory), tracks daily buys/sells, and ranks winning indicators
+              </p>
+            </div>
+            {fullUniverse && loadedSymbols && onLoadNseSecurity && (
+              <NseSymbolPicker
+                universe={fullUniverse}
+                loadedSymbols={loadedSymbols}
+                liveQuotes={liveQuotes}
+                loadingSymbol={loadingSymbol}
+                mode="add"
+                ariaLabel="Add any NSE stock into Portfolio Backtest basket"
+                placeholder={`+ Add from ${fullUniverse.totalCount.toLocaleString('en-IN')} NSE stocks...`}
+                className="w-60"
+                onSelectSecurity={(sec) => {
+                  void onLoadNseSecurity(sec);
+                }}
+              />
+            )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {/* History Horizon Selector */}

@@ -15,6 +15,9 @@ import {
   AlphaStockScanResult,
   TrajectoryDirection,
 } from '../engine/alphaScanner';
+import { LiveQuoteTick } from '../engine/liveStream';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
+import { NseSymbolPicker } from './NseSymbolPicker';
 
 interface AlphaScannerViewProps {
   scanOutput: AlphaScanOutput;
@@ -22,6 +25,11 @@ interface AlphaScannerViewProps {
   isActiveSignalsStrategy: boolean;
   lastUpdateDisplay: string | null;
   openPositionsCount?: number;
+  fullUniverse?: NseFullUniversePayload | null;
+  loadedSymbols?: Set<string>;
+  liveQuotes?: Record<string, LiveQuoteTick>;
+  loadingSymbol?: string | null;
+  onAddNseStockToScanner?: (sec: NseUniverseSecurity) => void;
   onActivateAsSignalsStrategy: () => void;
   onRunInBacktestLab: () => void;
   onOpenStrategyConfig: () => void;
@@ -64,6 +72,11 @@ export const AlphaScannerView: React.FC<AlphaScannerViewProps> = ({
   isActiveSignalsStrategy,
   lastUpdateDisplay,
   openPositionsCount = 0,
+  fullUniverse = null,
+  loadedSymbols,
+  liveQuotes,
+  loadingSymbol = null,
+  onAddNseStockToScanner,
   onActivateAsSignalsStrategy,
   onRunInBacktestLab,
   onOpenStrategyConfig,
@@ -559,6 +572,23 @@ export const AlphaScannerView: React.FC<AlphaScannerViewProps> = ({
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {onAddNseStockToScanner && fullUniverse && loadedSymbols && (
+                  <NseSymbolPicker
+                    universe={fullUniverse}
+                    loadedSymbols={loadedSymbols}
+                    liveQuotes={liveQuotes}
+                    loadingSymbol={loadingSymbol}
+                    mode="add"
+                    ariaLabel="Add any NSE stock to Alpha Scanner"
+                    placeholder={`+ Scan any of ${fullUniverse.totalCount.toLocaleString('en-IN')} NSE stocks...`}
+                    className="w-64"
+                    onSelectSecurity={(sec) => {
+                      onAddNseStockToScanner(sec);
+                      setScannerFilter('ALL');
+                      setScannerSearch(sec.symbol);
+                    }}
+                  />
+                )}
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2" />
                   <input

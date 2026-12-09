@@ -1,14 +1,22 @@
 import React, { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import { Loader2, Plus, Search } from 'lucide-react';
 import { LiveQuoteTick } from '../engine/liveStream';
+import {
+  NseFullUniversePayload,
+  NseUniverseSecurity,
+  filterAndSortNseUniverse,
+} from '../engine/nseFullUniverse';
 import { SectorName, SignalAction, TradeMode, TradeSignal } from '../engine/types';
 
 interface SignalsTableViewProps {
   signals: TradeSignal[];
   liveQuotes?: Record<string, LiveQuoteTick>;
+  fullUniverse?: NseFullUniversePayload | null;
+  loadingSymbol?: string | null;
   selectedSymbol: string;
   tradeMode: TradeMode;
   onSelectSymbol: (symbol: string) => void;
+  onLoadNseSecurity?: (sec: NseUniverseSecurity) => void;
 }
 
 type FilterMode =
@@ -21,9 +29,12 @@ type FilterMode =
 export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
   signals,
   liveQuotes,
+  fullUniverse,
+  loadingSymbol = null,
   selectedSymbol,
   tradeMode,
   onSelectSymbol,
+  onLoadNseSecurity,
 }) => {
   const [search, setSearch] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('TOP_RANKED');
@@ -81,6 +92,21 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
     });
   }, [signals, search, filterMode, sectorFilter, highRankOnly]);
 
+  const directoryExtraMatches = useMemo(() => {
+    const q = search.trim();
+    if (!q || !fullUniverse?.securities.length) return [];
+    const activeSet = new Set(signals.map((s) => s.symbol));
+    return filterAndSortNseUniverse(fullUniverse.securities, {
+      search: q,
+      quickFilter: 'ALL',
+      industry: 'ALL',
+      sortBy: 'turnover',
+      sortDir: 'desc',
+    })
+      .filter((sec) => !activeSet.has(sec.symbol))
+      .slice(0, 6);
+  }, [search, fullUniverse, signals]);
+
   return (
     <section
       aria-label="Ranked NSE Swing Signal Scanner"
@@ -90,10 +116,15 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
       <div className="p-4 border-b border-[#1E293B] flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-white">
-            Ranked NSE Swing Scanner ({signals.length} F&amp;O Stocks)
+            Ranked NSE Swing Scanner ({signals.length} Active
+            {fullUniverse
+              ? ` · ${fullUniverse.totalCount.toLocaleString('en-IN')} NSE Linked`
+              : ' F&O Stocks'}
+            )
           </h2>
           <p className="text-xs text-[#94A3B8] mt-0.5">
-            Ranks every stock using Daily Royston Dot + Daily RSI Divergence + Daily EMA Reversal &amp; Breakout + Daily Order Block
+            Ranks every loaded NSE stock using Daily Royston Dot + Daily RSI Divergence + Daily EMA Reversal &amp; Breakout + Daily Order Block. Search any of the{' '}
+            {fullUniverse ? fullUniverse.totalCount.toLocaleString('en-IN') : '3,400+'} NSE stocks below to load live analysis.
           </p>
         </div>
 
@@ -398,6 +429,41 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {directoryExtraMatches.length > 0 && onLoadNseSecurity && (
+        <div className="p-3.5 border-t border-[#1E293B] bg-[#0B111A]/80 space-y-2">
+          <div className="text-[11px] font-mono text-[#38BDF8]">
+            Load live 2Y candles &amp; full indicators from All-NSE Directory ({fullUniverse?.totalCount.toLocaleString('en-IN')} securities):
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {directoryExtraMatches.map((sec) => {
+              const busy = loadingSymbol === sec.symbol;
+              return (
+                <button
+                  key={sec.symbol}
+                  type="button"
+                  disabled={busy}
+                  onClick={() => onLoadNseSecurity(sec)}
+                  className="px-2.5 py-1.5 text-xs bg-[#111827] hover:bg-[#1E293B] border border-[#1E293B] hover:border-[#38BDF8]/60 rounded-md inline-flex items-center gap-2 text-left transition-colors"
+                >
+                  {busy ? (
+                    <Loader2 className="w-3.5 h-3.5 text-[#38BDF8] animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  )}
+                  <span className="font-mono font-semibold text-white">{sec.symbol}</span>
+                  <span className="text-[11px] text-[#94A3B8] max-w-[140px] truncate">{sec.name}</span>
+                  {sec.ltp !== null && (
+                    <span className="font-mono tabular-nums text-[11px] text-[#CBD5E1]">
+                      ₹{sec.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
     </section>

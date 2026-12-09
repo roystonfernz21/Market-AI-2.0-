@@ -1,3 +1,4 @@
+import fs from 'fs';
 import http from 'http';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import express from 'express';
@@ -271,6 +272,34 @@ async function fetchLatestNseBhavcopyCsv(): Promise<string | null> {
   return null;
 }
 
+function loadBundledNseMasterDirectory(): NseFullUniversePayload | null {
+  const candidates = [
+    path.resolve(__dirname, 'public', 'nse-master-directory.json'),
+    path.resolve(__dirname, 'dist', 'nse-master-directory.json'),
+  ];
+  for (const filePath of candidates) {
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const raw = fs.readFileSync(filePath, 'utf8');
+      const parsed = JSON.parse(raw) as NseFullUniversePayload;
+      if (parsed && Array.isArray(parsed.securities) && parsed.securities.length >= 1000) {
+        return parsed;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+// Hydrate NSE symbol lookup map synchronously on startup from bundled official 3,487 directory
+const initialBundledDirectory = loadBundledNseMasterDirectory();
+if (initialBundledDirectory) {
+  for (const sec of initialBundledDirectory.securities) {
+    nseUniverseSymbolMap.set(sec.symbol, sec);
+  }
+}
+
 async function fetchNseFullUniverse(forceRefresh = false): Promise<NseFullUniversePayload> {
   const now = Date.now();
   if (!forceRefresh && cachedFullUniverse && cachedFullUniverse.expiresAt > now) {
@@ -298,16 +327,33 @@ async function fetchNseFullUniverse(forceRefresh = false): Promise<NseFullUniver
       : { bhavcopyDate: null, rows: new Map() };
 
     const isLive = equities.length >= 500 || bhavParsed.rows.size >= 500;
+    let payload: NseFullUniversePayload;
 
-    const payload = assembleNseFullUniverse({
-      equities,
-      etfs,
-      sme,
-      industryMap,
-      bhavcopyRows: bhavParsed.rows,
-      bhavcopyDate: bhavParsed.bhavcopyDate,
-      source: isLive ? 'NSE_ARCHIVES_LIVE' : 'CORE_FALLBACK',
-    });
+    if (isLive) {
+      payload = assembleNseFullUniverse({
+        equities,
+        etfs,
+        sme,
+        industryMap,
+        bhavcopyRows: bhavParsed.rows,
+        bhavcopyDate: bhavParsed.bhavcopyDate,
+        source: 'NSE_ARCHIVES_LIVE',
+      });
+    } else {
+      // Cloud IPs (e.g. Render) may occasionally be throttled by NSE Archives — serve full 3,487 bundled official snapshot instead of collapsing to 51 F&O
+      const bundled = loadBundledNseMasterDirectory();
+      payload =
+        bundled ??
+        assembleNseFullUniverse({
+          equities,
+          etfs,
+          sme,
+          industryMap,
+          bhavcopyRows: bhavParsed.rows,
+          bhavcopyDate: bhavParsed.bhavcopyDate,
+          source: 'CORE_FALLBACK',
+        });
+    }
 
     nseUniverseSymbolMap.clear();
     for (const sec of payload.securities) {
@@ -315,7 +361,7 @@ async function fetchNseFullUniverse(forceRefresh = false): Promise<NseFullUniver
     }
 
     cachedFullUniverse = {
-      expiresAt: Date.now() + (isLive ? 15 * 60_000 : 60_000),
+      expiresAt: Date.now() + (isLive ? 15 * 60_000 : 2 * 60_000),
       payload,
     };
 
@@ -618,7 +664,18 @@ async function resolveAnyNseInstrument(rawSymbol: string): Promise<ResolvedNseIn
   }
 
   const entry = nseUniverseSymbolMap.get(symbol);
-  if (!entry) return null;
+  if (!entry) {
+    // Allow newly listed NSE tickers with valid format to resolve via Yahoo .NS directly
+    return {
+      symbol,
+      yahooSymbol: `${symbol}.NS`,
+      name: symbol,
+      sector: 'Infra & Telecom',
+      basePrice: 500,
+      lotSize: 1,
+      strikeStep: 10,
+    };
+  }
 
   const basePrice = entry.ltp && entry.ltp > 0 ? entry.ltp : 500;
   const strikeStep = basePrice >= 5000 ? 100 : basePrice >= 1500 ? 50 : basePrice >= 400 ? 10 : 5;
@@ -872,10 +929,40 @@ function securePasswordMatch(provided: string, expected: string | undefined): bo
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
+function resolveListenPort(): number {
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--port' && argv[i + 1]) {
+      const parsed = Number(argv[i + 1]);
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    } else if (arg.startsWith('--port=')) {
+      const parsed = Number(arg.slice('--port='.length));
+      if (Number.isInteger(parsed) && parsed > 0 && parsed < 65536) return parsed;
+    }
+  }
+  const envPort = Number(process.env.PORT);
+  const nginxPort = Number(process.env.NGINX_PORT);
+  const defaultAppPort = Number(process.env.DEFAULT_APP_PORT ?? 3000);
+  // In AI Studio / Cloud Run dev containers, PORT=8080 belongs to nginx which proxies to port 3000
+  if (
+    process.env.NODE_ENV !== 'production' &&
+    Number.isInteger(nginxPort) &&
+    nginxPort > 0 &&
+    envPort === nginxPort
+  ) {
+    return Number.isInteger(defaultAppPort) && defaultAppPort > 0 ? defaultAppPort : 3000;
+  }
+  if (Number.isInteger(envPort) && envPort > 0 && envPort < 65536) {
+    return envPort;
+  }
+  return Number.isInteger(defaultAppPort) && defaultAppPort > 0 ? defaultAppPort : 3000;
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const PORT = Number(process.env.PORT ?? 3000);
+  const PORT = resolveListenPort();
 
   // Real-time WebSocket stream attached to the same HTTP server on port 3000
   const wss = new WebSocketServer({
@@ -1435,6 +1522,99 @@ async function startServer() {
     res.json(payload);
   });
 
+  // Batch candles endpoint so users can load 5–25 stocks from the 3,487 NSE directory into all tools at once
+  app.post('/api/market/candles-batch', async (req, res) => {
+    const rawSymbols = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+    const interval = typeof req.body?.interval === 'string' ? req.body.interval.trim() : '1d';
+    if (!ALLOWED_INTERVALS.has(interval)) {
+      res.status(400).json({ error: 'Invalid chart interval parameter.' });
+      return;
+    }
+
+    const uniqueSymbols: string[] = [];
+    const seen = new Set<string>();
+    for (const s of rawSymbols) {
+      if (typeof s !== 'string') continue;
+      const sym = s.toUpperCase().trim();
+      if (!sym || seen.has(sym) || !isValidNseSymbolFormat(sym)) continue;
+      seen.add(sym);
+      uniqueSymbols.push(sym);
+      if (uniqueSymbols.length >= 25) break;
+    }
+
+    if (uniqueSymbols.length === 0) {
+      res.status(400).json({ error: 'Provide between 1 and 25 valid NSE symbols.' });
+      return;
+    }
+
+    const range = INTERVAL_DEFAULT_RANGE[interval] ?? '2y';
+    const items: Array<{
+      symbol: string;
+      source: string;
+      candles: OhlcBar[];
+      meta: {
+        name: string;
+        sector: SectorName;
+        lotSize: number;
+        strikeStep: number;
+        yahooSymbol: string;
+      };
+    }> = [];
+
+    for (let i = 0; i < uniqueSymbols.length; i += 8) {
+      const slice = uniqueSymbols.slice(i, i + 8);
+      await Promise.allSettled(
+        slice.map(async (sym) => {
+          const meta = await resolveAnyNseInstrument(sym);
+          if (!meta) return;
+          const cacheKey = `${meta.symbol}:${interval}`;
+          const cached = candleCache.get(cacheKey);
+          if (cached && cached.expiresAt > Date.now() && cached.payload.candles.length >= 30) {
+            items.push({
+              symbol: meta.symbol,
+              source: cached.payload.source,
+              candles: cached.payload.candles,
+              meta: cached.payload.meta ?? {
+                name: meta.name,
+                sector: meta.sector,
+                lotSize: meta.lotSize,
+                strikeStep: meta.strikeStep,
+                yahooSymbol: meta.yahooSymbol,
+              },
+            });
+            return;
+          }
+          const live = await fetchYahooCandles(meta.yahooSymbol, range, interval);
+          if (live && live.length >= 30) {
+            const payload = {
+              symbol: meta.symbol,
+              interval,
+              source: 'NSE_YAHOO_LIVE',
+              candles: live,
+              meta: {
+                name: meta.name,
+                sector: meta.sector,
+                lotSize: meta.lotSize,
+                strikeStep: meta.strikeStep,
+                yahooSymbol: meta.yahooSymbol,
+              },
+            };
+            candleCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
+            items.push({
+              symbol: meta.symbol,
+              source: payload.source,
+              candles: live,
+              meta: payload.meta,
+            });
+          }
+        })
+      );
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ interval, loadedCount: items.length, items });
+  });
+
   // Multi-year Portfolio Backtest History (up to 5 years daily bars for top liquid NSE F&O universe + Nifty + sectors)
   const portfolioCache = new Map<
     number,
@@ -1835,8 +2015,12 @@ async function startServer() {
   });
 
   if (process.env.NODE_ENV !== 'production') {
+    const disableHmr = process.env.DISABLE_HMR === 'true' || Boolean(process.env.K_SERVICE);
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: disableHmr ? false : undefined,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -1847,6 +2031,11 @@ async function startServer() {
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  httpServer.on('error', (err) => {
+    console.error('MarketLab HTTP server error:', err);
+    process.exit(1);
+  });
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`MarketLab NSE Terminal running on http://localhost:${PORT}`);
@@ -1862,4 +2051,7 @@ async function startServer() {
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('Failed to start MarketLab server:', err);
+  process.exit(1);
+});

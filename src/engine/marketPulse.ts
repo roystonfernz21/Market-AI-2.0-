@@ -1,6 +1,8 @@
 import { LiveQuoteTick } from './liveStream';
-import { NSE_FO_UNIVERSE } from './nseUniverse';
+import { NseFullUniversePayload, NseUniverseSecurity } from './nseFullUniverse';
+import { getAllActiveInstrumentMetas } from './nseUniverse';
 import {
+  InstrumentMeta,
   MarketOverviewPayload,
   OhlcBar,
   RotationQuadrant,
@@ -118,6 +120,20 @@ export interface MarketPulseSnapshot {
   topOutflows: FoOrderFlowRow[];
   greenDotCount: number;
   bullishObCount: number;
+  fullNseBreadth?: {
+    totalCount: number;
+    pricedCount: number;
+    advances: number;
+    declines: number;
+    unchanged: number;
+    advancePct: number;
+    bhavcopyDate: string | null;
+    highDeliveryCount: number;
+    topGainers: NseUniverseSecurity[];
+    topLosers: NseUniverseSecurity[];
+    topTurnover: NseUniverseSecurity[];
+    highDeliveryLeaders: NseUniverseSecurity[];
+  };
 }
 
 export interface MarketPulseInput {
@@ -125,6 +141,8 @@ export interface MarketPulseInput {
   signals: TradeSignal[];
   sectors: SectorRotationMetric[];
   liveQuotes?: Record<string, LiveQuoteTick>;
+  extraMetas?: InstrumentMeta[];
+  fullUniverse?: NseFullUniversePayload | null;
 }
 
 function clamp(v: number, lo: number, hi: number): number {
@@ -284,7 +302,7 @@ function buildIndexExpectedRange(
 }
 
 export function buildMarketPulseSnapshot(input: MarketPulseInput): MarketPulseSnapshot {
-  const { marketData, signals, sectors, liveQuotes = {} } = input;
+  const { marketData, signals, sectors, liveQuotes = {}, extraMetas, fullUniverse } = input;
 
   const niftyTick = liveQuotes['NIFTY'];
   const bankTick = liveQuotes['BANKNIFTY'];
@@ -302,7 +320,7 @@ export function buildMarketPulseSnapshot(input: MarketPulseInput): MarketPulseSn
   const sectorMetricMap = new Map<SectorName, SectorRotationMetric>();
   for (const m of sectors) sectorMetricMap.set(m.sector, m);
 
-  // Build per-stock F&O Order Flow & Money Flow rows
+  // Build per-stock Order Flow & Money Flow rows (51 F&O + all dynamically loaded NSE stocks)
   const orderFlowRows: FoOrderFlowRow[] = [];
   let advances = 0;
   let declines = 0;
@@ -329,7 +347,8 @@ export function buildMarketPulseSnapshot(input: MarketPulseInput): MarketPulseSn
     }
   >();
 
-  for (const meta of NSE_FO_UNIVERSE) {
+  const activeMetas = getAllActiveInstrumentMetas(extraMetas);
+  for (const meta of activeMetas) {
     if (meta.sector === 'Index') continue;
     const bars = marketData.instruments[meta.symbol];
     if (!bars || bars.length < 2) continue;
@@ -617,6 +636,45 @@ export function buildMarketPulseSnapshot(input: MarketPulseInput): MarketPulseSn
   const topInflows = sortedByNetFlow.slice(0, 5);
   const topOutflows = [...sortedByNetFlow].reverse().slice(0, 5);
 
+  let fullNseBreadth: MarketPulseSnapshot['fullNseBreadth'];
+  if (fullUniverse && fullUniverse.securities.length > 0) {
+    const liquidPriced = fullUniverse.securities.filter(
+      (s) => s.securityType !== 'INDEX' && s.ltp !== null && s.changePct !== null && (s.turnoverLakhs ?? 0) >= 200
+    );
+    const topGainers = [...liquidPriced]
+      .filter((s) => (s.changePct ?? 0) > 0)
+      .sort((a, b) => (b.changePct ?? 0) - (a.changePct ?? 0))
+      .slice(0, 8);
+    const topLosers = [...liquidPriced]
+      .filter((s) => (s.changePct ?? 0) < 0)
+      .sort((a, b) => (a.changePct ?? 0) - (b.changePct ?? 0))
+      .slice(0, 8);
+    const topTurnover = [...fullUniverse.securities]
+      .filter((s) => s.securityType !== 'INDEX' && (s.turnoverLakhs ?? 0) > 0)
+      .sort((a, b) => (b.turnoverLakhs ?? 0) - (a.turnoverLakhs ?? 0))
+      .slice(0, 8);
+    const highDeliv = liquidPriced.filter((s) => (s.deliveryPct ?? 0) >= 55);
+    const highDeliveryLeaders = [...highDeliv]
+      .sort((a, b) => (b.turnoverLakhs ?? 0) - (a.turnoverLakhs ?? 0))
+      .slice(0, 8);
+
+    const denom = Math.max(1, fullUniverse.advances + fullUniverse.declines);
+    fullNseBreadth = {
+      totalCount: fullUniverse.totalCount,
+      pricedCount: fullUniverse.pricedCount,
+      advances: fullUniverse.advances,
+      declines: fullUniverse.declines,
+      unchanged: fullUniverse.unchanged,
+      advancePct: Number(((fullUniverse.advances / denom) * 100).toFixed(1)),
+      bhavcopyDate: fullUniverse.bhavcopyDate,
+      highDeliveryCount: fullUniverse.securities.filter((s) => (s.deliveryPct ?? 0) >= 55).length,
+      topGainers,
+      topLosers,
+      topTurnover,
+      highDeliveryLeaders,
+    };
+  }
+
   return {
     asOf: marketData.asOf,
     moodScore,
@@ -648,5 +706,6 @@ export function buildMarketPulseSnapshot(input: MarketPulseInput): MarketPulseSn
     topOutflows,
     greenDotCount,
     bullishObCount,
+    fullNseBreadth,
   };
 }

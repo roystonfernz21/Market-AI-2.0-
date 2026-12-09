@@ -1,5 +1,5 @@
 import { calculateATR, round2 } from '../indicators';
-import { NSE_FO_UNIVERSE } from '../nseUniverse';
+import { getAllActiveInstrumentMetas } from '../nseUniverse';
 import {
   DEFAULT_TRADING_AI_MODULES,
   aggregateDailyToWeekly,
@@ -133,8 +133,7 @@ export function runAlphaScannerBacktest(
   const normalizedWeights = computeNormalizedWeights(scannerConfig.conditions);
   const orderedConds = sortConditionsByPriority(scannerConfig.conditions);
 
-  // Use top 3 index-weighted stocks per sector (max ~24 stocks) for crisp, authentic walk-forward speed
-  const candidateStocks = NSE_FO_UNIVERSE.filter((m) => {
+  const candidateStocks = getAllActiveInstrumentMetas(universe.extraMetas).filter((m) => {
     if (m.sector === 'Index') return false;
     const b = universe.instruments[m.symbol];
     return Boolean(b && b.length >= totalBars - 5);

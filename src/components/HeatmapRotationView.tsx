@@ -1,5 +1,7 @@
 import React, { useMemo, useState } from 'react';
+import { Search } from 'lucide-react';
 import { SectorRotationRrgResult, TrajectoryDirection } from '../engine/alphaScanner';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
 import { NSE_FO_UNIVERSE } from '../engine/nseUniverse';
 import {
   RrgBenchmarkId,
@@ -29,7 +31,9 @@ interface HeatmapRotationViewProps {
   rrgPayload: RrgSectorsApiPayload | null;
   loadingRrg: boolean;
   onRefreshRrg: () => void;
+  fullUniverse?: NseFullUniversePayload | null;
   onInspectSymbol: (symbol: string) => void;
+  onOpenSecurity?: (sec: NseUniverseSecurity) => void;
 }
 
 function formatTrajectory(t: TrajectoryDirection): string {
@@ -56,9 +60,13 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
   rrgPayload,
   loadingRrg,
   onRefreshRrg,
+  fullUniverse = null,
   onInspectSymbol,
+  onOpenSecurity,
 }) => {
   const [selectedSector, setSelectedSector] = useState<'ALL' | SectorName>('ALL');
+  const [heatmapScope, setHeatmapScope] = useState<'ACTIVE' | 'ALL_NSE'>('ACTIVE');
+  const [heatmapSearch, setHeatmapSearch] = useState('');
   const [rrgTimeframe, setRrgTimeframe] = useState<RrgTimeframe>('DAILY');
   const [rrgBenchmark, setRrgBenchmark] = useState<RrgBenchmarkId>('NIFTY');
   const [rrgScope, setRrgScope] = useState<RrgScope>('ALL_SECTORS');
@@ -136,15 +144,42 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
   }, []);
 
   const groupedAssets = useMemo(() => {
+    const q = heatmapSearch.trim().toLowerCase();
     const groups = new Map<SectorName, TradeSignal[]>();
     for (const s of signals) {
       if (selectedSector !== 'ALL' && s.sector !== selectedSector) continue;
+      if (q && !s.symbol.toLowerCase().includes(q) && !s.name.toLowerCase().includes(q)) continue;
       const list = groups.get(s.sector) ?? [];
       list.push(s);
       groups.set(s.sector, list);
     }
     return Array.from(groups.entries());
-  }, [signals, selectedSector]);
+  }, [signals, selectedSector, heatmapSearch]);
+
+  const groupedFullNseAssets = useMemo(() => {
+    if (!fullUniverse?.securities.length) return [];
+    const q = heatmapSearch.trim().toLowerCase();
+    const groups = new Map<SectorName, NseUniverseSecurity[]>();
+    const perSectorCap = selectedSector === 'ALL' ? 12 : 48;
+    for (const sec of fullUniverse.securities) {
+      if (sec.securityType === 'INDEX' || sec.ltp === null) continue;
+      if (selectedSector !== 'ALL' && sec.sector !== selectedSector) continue;
+      if (
+        q &&
+        !sec.symbol.toLowerCase().includes(q) &&
+        !sec.name.toLowerCase().includes(q) &&
+        !sec.industry.toLowerCase().includes(q)
+      ) {
+        continue;
+      }
+      const list = groups.get(sec.sector) ?? [];
+      if (list.length < perSectorCap) {
+        list.push(sec);
+        groups.set(sec.sector, list);
+      }
+    }
+    return Array.from(groups.entries());
+  }, [fullUniverse, selectedSector, heatmapSearch]);
 
   const getTileStyle = (changePct: number, action: TradeSignal['action']) => {
     if (changePct >= 1.4 || (action === 'BUY' && changePct >= 0.4)) {
@@ -318,7 +353,7 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
         </div>
       </section>
 
-      {/* Portfolio & All-Assets F&O Heatmap */}
+      {/* Portfolio & All-Assets NSE Heatmap */}
       <section
         aria-label="NSE F&O Portfolio Heatmap"
         className="bg-[#111827] border border-[#1E293B] rounded-lg p-5"
@@ -326,100 +361,199 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#1E293B]">
           <div>
             <h2 className="text-base font-semibold text-white">
-              NSE F&amp;O Portfolio &amp; Asset Heatmap
+              NSE Portfolio &amp; Full-Market Asset Heatmap
             </h2>
             <p className="text-xs text-[#94A3B8] mt-0.5">
-              Tile area scales with portfolio weight · Click any asset to inspect Order Blocks and
-              Volume Profile
+              Switch between Active Analyzed ({signals.length}) and All{' '}
+              {fullUniverse ? fullUniverse.totalCount.toLocaleString('en-IN') : '3,400+'} NSE Listed Stocks · Click any tile to load live Chart &amp; Indicators
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md">
+          <div className="flex flex-wrap items-center gap-2">
+            {fullUniverse && (
+              <div className="flex items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setHeatmapScope('ACTIVE')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    heatmapScope === 'ACTIVE'
+                      ? 'bg-[#2563EB] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  Active ({signals.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setHeatmapScope('ALL_NSE')}
+                  className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+                    heatmapScope === 'ALL_NSE'
+                      ? 'bg-[#089981] text-white'
+                      : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  All NSE ({fullUniverse.totalCount.toLocaleString('en-IN')})
+                </button>
+              </div>
+            )}
+
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-[#64748B] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={heatmapSearch}
+                onChange={(e) => setHeatmapSearch(e.target.value)}
+                placeholder="Filter heatmap symbol..."
+                aria-label="Filter heatmap stocks"
+                className="h-8 w-44 pl-8 pr-2.5 text-xs bg-[#0B111A] border border-[#1E293B] focus:border-[#38BDF8] rounded-md text-white placeholder-[#64748B] focus:outline-none"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-3 flex flex-wrap items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md w-fit">
+          <button
+            type="button"
+            onClick={() => setSelectedSector('ALL')}
+            className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
+              selectedSector === 'ALL'
+                ? 'bg-[#2563EB] text-white'
+                : 'text-[#94A3B8] hover:text-white'
+            }`}
+          >
+            All Sectors
+          </button>
+          {sectors.map((sec) => (
             <button
+              key={sec.sector}
               type="button"
-              onClick={() => setSelectedSector('ALL')}
+              onClick={() => setSelectedSector(sec.sector)}
               className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                selectedSector === 'ALL'
+                selectedSector === sec.sector
                   ? 'bg-[#2563EB] text-white'
                   : 'text-[#94A3B8] hover:text-white'
               }`}
             >
-              All Sectors
+              {sec.sector}
             </button>
-            {sectors.map((sec) => (
-              <button
-                key={sec.sector}
-                type="button"
-                onClick={() => setSelectedSector(sec.sector)}
-                className={`px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 ${
-                  selectedSector === sec.sector
-                    ? 'bg-[#2563EB] text-white'
-                    : 'text-[#94A3B8] hover:text-white'
-                }`}
-              >
-                {sec.sector}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="mt-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
-          {groupedAssets.map(([sector, items]) => (
-            <div key={sector} className="space-y-2">
-              <div className="flex items-center justify-between text-xs">
-                <span className="font-semibold text-[#E2E8F0]">{sector}</span>
-                <span className="text-[#94A3B8] font-mono tabular-nums">
-                  {items.length} {items.length === 1 ? 'asset' : 'assets'}
-                </span>
-              </div>
-              <div className="grid grid-cols-6 gap-2">
-                {items.map((item) => {
-                  const weight = weightMap.get(item.symbol) ?? 7;
-                  const colSpan =
-                    items.length === 1
-                      ? 'col-span-6'
-                      : weight >= 11
-                        ? 'col-span-6 sm:col-span-3'
-                        : 'col-span-3';
-                  return (
-                    <button
-                      key={item.symbol}
-                      type="button"
-                      onClick={() => onInspectSymbol(item.symbol)}
-                      className={`${colSpan} text-left p-3 rounded-md border transition-colors ${getTileStyle(
-                        item.changePct,
-                        item.action
-                      )}`}
-                    >
-                      <div className="flex items-baseline justify-between gap-1">
-                        <span className="text-xs font-bold text-white truncate">{item.symbol}</span>
-                        <span className="text-[11px] font-mono font-semibold text-[#E2E8F0]">
-                          {item.action}
-                        </span>
-                      </div>
-                      <div className="mt-1.5 flex items-baseline justify-between font-mono tabular-nums">
-                        <span className="text-sm font-semibold text-white">
-                          ₹{item.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })}
-                        </span>
-                        <span
-                          className={`text-xs font-medium ${
-                            item.changePct >= 0 ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
-                          }`}
-                        >
-                          {item.changePct >= 0 ? '+' : ''}
-                          {item.changePct.toFixed(2)}%
-                        </span>
-                      </div>
-                      <div className="mt-1 text-[11px] text-[#CBD5E1]/85 font-mono tabular-nums">
-                        RSI {item.rsi14.toFixed(0)} · Score {item.confidence}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
           ))}
         </div>
+
+        {heatmapScope === 'ALL_NSE' && fullUniverse ? (
+          <div className="mt-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+            {groupedFullNseAssets.map(([sector, items]) => (
+              <div key={sector} className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[#E2E8F0]">{sector}</span>
+                  <span className="text-[#94A3B8] font-mono tabular-nums">
+                    Top {items.length} by NSE Turnover
+                  </span>
+                </div>
+                <div className="grid grid-cols-6 gap-2">
+                  {items.map((sec) => {
+                    const chg = sec.changePct ?? 0;
+                    const pseudoAction: TradeSignal['action'] =
+                      chg >= 1 ? 'BUY' : chg <= -1 ? 'SELL' : 'WATCH';
+                    return (
+                      <button
+                        key={sec.symbol}
+                        type="button"
+                        onClick={() =>
+                          onOpenSecurity ? onOpenSecurity(sec) : onInspectSymbol(sec.symbol)
+                        }
+                        className={`col-span-3 text-left p-2.5 rounded-md border transition-colors ${getTileStyle(
+                          chg,
+                          pseudoAction
+                        )}`}
+                      >
+                        <div className="flex items-baseline justify-between gap-1">
+                          <span className="text-xs font-bold text-white truncate">{sec.symbol}</span>
+                          <span className="text-[10px] font-mono text-[#CBD5E1]">
+                            {sec.deliveryPct !== null ? `${sec.deliveryPct.toFixed(0)}%D` : sec.series}
+                          </span>
+                        </div>
+                        <div className="mt-1 flex items-baseline justify-between font-mono tabular-nums">
+                          <span className="text-xs font-semibold text-white">
+                            ₹{(sec.ltp ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 1 })}
+                          </span>
+                          <span
+                            className={`text-[11px] font-medium ${
+                              chg >= 0 ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                            }`}
+                          >
+                            {chg >= 0 ? '+' : ''}
+                            {chg.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="mt-0.5 text-[10px] text-[#CBD5E1]/80 truncate">
+                          {sec.name}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="mt-5 grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
+            {groupedAssets.map(([sector, items]) => (
+              <div key={sector} className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-[#E2E8F0]">{sector}</span>
+                  <span className="text-[#94A3B8] font-mono tabular-nums">
+                    {items.length} {items.length === 1 ? 'asset' : 'assets'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-6 gap-2">
+                  {items.map((item) => {
+                    const weight = weightMap.get(item.symbol) ?? 7;
+                    const colSpan =
+                      items.length === 1
+                        ? 'col-span-6'
+                        : weight >= 11
+                          ? 'col-span-6 sm:col-span-3'
+                          : 'col-span-3';
+                    return (
+                      <button
+                        key={item.symbol}
+                        type="button"
+                        onClick={() => onInspectSymbol(item.symbol)}
+                        className={`${colSpan} text-left p-3 rounded-md border transition-colors ${getTileStyle(
+                          item.changePct,
+                          item.action
+                        )}`}
+                      >
+                        <div className="flex items-baseline justify-between gap-1">
+                          <span className="text-xs font-bold text-white truncate">{item.symbol}</span>
+                          <span className="text-[11px] font-mono font-semibold text-[#E2E8F0]">
+                            {item.action}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex items-baseline justify-between font-mono tabular-nums">
+                          <span className="text-sm font-semibold text-white">
+                            ₹{item.ltp.toLocaleString('en-IN', { maximumFractionDigits: 1 })}
+                          </span>
+                          <span
+                            className={`text-xs font-medium ${
+                              item.changePct >= 0 ? 'text-[#86EFAC]' : 'text-[#FCA5A5]'
+                            }`}
+                          >
+                            {item.changePct >= 0 ? '+' : ''}
+                            {item.changePct.toFixed(2)}%
+                          </span>
+                        </div>
+                        <div className="mt-1 text-[11px] text-[#CBD5E1]/85 font-mono tabular-nums">
+                          RSI {item.rsi14.toFixed(0)} · Score {item.confidence}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
       </section>
     </div>
   );

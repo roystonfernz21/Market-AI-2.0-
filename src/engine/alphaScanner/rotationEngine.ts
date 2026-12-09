@@ -362,15 +362,25 @@ export function evaluateStockRotationForSector(params: {
   sectorBars: OhlcBar[] | undefined;
   cfg: StockRotationConfig;
   eligibleSide: 'CE' | 'PE' | 'NONE';
+  isDynamicNseMember?: boolean;
 }): StockRotationRrgResult {
-  const { symbol, sector, stockBars, niftyBars, sectorBars, cfg, eligibleSide } = params;
+  const {
+    symbol,
+    sector,
+    stockBars,
+    niftyBars,
+    sectorBars,
+    cfg,
+    eligibleSide,
+    isDynamicNseMember = false,
+  } = params;
 
   const sectorMembers = getWeightedSectorConstituents(sector);
   const memberInfo = sectorMembers.find((m) => m.meta.symbol === symbol);
-  const sectorIndexWeightPct = memberInfo?.sectorIndexWeightPct ?? 0;
-  const rankInSectorByWeight = memberInfo?.rankInSector ?? 99;
+  const sectorIndexWeightPct = memberInfo?.sectorIndexWeightPct ?? (isDynamicNseMember ? 2.5 : 0);
+  const rankInSectorByWeight = memberInfo?.rankInSector ?? (isDynamicNseMember ? 1 : 99);
   const isTopWeightedConstituent =
-    rankInSectorByWeight <= Math.max(1, Math.round(cfg.topStocksPerSector));
+    isDynamicNseMember || rankInSectorByWeight <= Math.max(1, Math.round(cfg.topStocksPerSector));
 
   const benchmarkBars =
     cfg.benchmark === 'SECTOR' && sectorBars && sectorBars.length >= 35 ? sectorBars : niftyBars;

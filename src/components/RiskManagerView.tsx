@@ -1,9 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { LiveQuoteTick } from '../engine/liveStream';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
 import { evaluatePositionRisk } from '../engine/risk';
 import { DEFAULT_TRADING_AI_MODULES, TradingAiModuleConfig } from '../engine/tradingAiModules';
 import { PaperPosition, RiskProfile, TradeMode, TradeSignal } from '../engine/types';
 import { LivePositionMonitorPanel } from './LivePositionMonitorPanel';
+import { NseSymbolPicker } from './NseSymbolPicker';
 
 interface RiskManagerViewProps {
   signals: TradeSignal[];
@@ -11,6 +13,10 @@ interface RiskManagerViewProps {
   selectedSymbol: string;
   onSelectSymbol: (symbol: string) => void;
   onInspectSymbol?: (symbol: string) => void;
+  fullUniverse?: NseFullUniversePayload | null;
+  loadedSymbols?: Set<string>;
+  loadingSymbol?: string | null;
+  onLoadNseSecurity?: (sec: NseUniverseSecurity) => Promise<void> | void;
   tradeMode: TradeMode;
   onChangeTradeMode: (mode: TradeMode) => void;
   riskProfile: RiskProfile;
@@ -35,6 +41,10 @@ export const RiskManagerView: React.FC<RiskManagerViewProps> = ({
   selectedSymbol,
   onSelectSymbol,
   onInspectSymbol,
+  fullUniverse = null,
+  loadedSymbols,
+  loadingSymbol = null,
+  onLoadNseSecurity,
   tradeMode,
   onChangeTradeMode,
   riskProfile,
@@ -288,21 +298,43 @@ export const RiskManagerView: React.FC<RiskManagerViewProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <label className="sr-only" htmlFor="rk-symbol-select">
-                  Select instrument to size
-                </label>
-                <select
-                  id="rk-symbol-select"
-                  value={activeSignal.symbol}
-                  onChange={(e) => onSelectSymbol(e.target.value)}
-                  className="h-8 px-2.5 text-xs bg-[#0B111A] border border-[#1E293B] rounded-md text-white focus:outline-none focus:border-[#3B82F6]"
-                >
-                  {signals.map((s) => (
-                    <option key={s.symbol} value={s.symbol}>
-                      {s.symbol} ({s.action})
-                    </option>
-                  ))}
-                </select>
+                {fullUniverse && loadedSymbols && onLoadNseSecurity ? (
+                  <NseSymbolPicker
+                    universe={fullUniverse}
+                    loadedSymbols={loadedSymbols}
+                    liveQuotes={liveQuotes}
+                    value={activeSignal.symbol}
+                    loadingSymbol={loadingSymbol}
+                    mode="select"
+                    ariaLabel="Select any NSE instrument to size"
+                    className="w-56"
+                    onSelectSecurity={(sec) => {
+                      if (loadedSymbols.has(sec.symbol)) {
+                        onSelectSymbol(sec.symbol);
+                      } else {
+                        void onLoadNseSecurity(sec);
+                      }
+                    }}
+                  />
+                ) : (
+                  <>
+                    <label className="sr-only" htmlFor="rk-symbol-select">
+                      Select instrument to size
+                    </label>
+                    <select
+                      id="rk-symbol-select"
+                      value={activeSignal.symbol}
+                      onChange={(e) => onSelectSymbol(e.target.value)}
+                      className="h-8 px-2.5 text-xs bg-[#0B111A] border border-[#1E293B] rounded-md text-white focus:outline-none focus:border-[#3B82F6]"
+                    >
+                      {signals.map((s) => (
+                        <option key={s.symbol} value={s.symbol}>
+                          {s.symbol} ({s.action})
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                )}
 
                 <div className="flex items-center gap-1 p-1 bg-[#0B111A] border border-[#1E293B] rounded-md">
                   <button

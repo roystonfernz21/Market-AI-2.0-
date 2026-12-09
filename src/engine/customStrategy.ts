@@ -1,5 +1,5 @@
 import { resolveStructuralLevels, round2 } from './indicators';
-import { NSE_FO_UNIVERSE, getInstrumentMeta } from './nseUniverse';
+import { getAllActiveInstrumentMetas, getInstrumentMeta } from './nseUniverse';
 import {
   DEFAULT_TRADING_AI_MODULES,
   TradingAiModuleConfig,
@@ -1036,7 +1036,7 @@ export function searchStocksAndOptions(
   const stockMatches: MarketSearchResult[] = [];
   const optionMatches: MarketSearchResult[] = [];
 
-  const getMetaList = (): InstrumentMeta[] => NSE_FO_UNIVERSE;
+  const getMetaList = (): InstrumentMeta[] => getAllActiveInstrumentMetas();
 
   for (const meta of getMetaList()) {
     const sig = signalMap.get(meta.symbol);

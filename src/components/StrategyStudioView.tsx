@@ -20,14 +20,22 @@ import {
   TargetMethod,
   evaluateSignalWithStrategy,
 } from '../engine/customStrategy';
+import { LiveQuoteTick } from '../engine/liveStream';
+import { NseFullUniversePayload, NseUniverseSecurity } from '../engine/nseFullUniverse';
 import { DEFAULT_TRADING_AI_MODULES, TradingAiModuleConfig } from '../engine/tradingAiModules';
 import { RotationQuadrant, SectorRotationMetric, TradeSignal } from '../engine/types';
+import { NseSymbolPicker } from './NseSymbolPicker';
 
 interface StrategyStudioViewProps {
   savedStrategies: CustomStrategyRuleSet[];
   activeStrategyId: string | null;
   baseSignals: TradeSignal[];
   sectorMetrics: SectorRotationMetric[];
+  fullUniverse?: NseFullUniversePayload | null;
+  loadedSymbols?: Set<string>;
+  liveQuotes?: Record<string, LiveQuoteTick>;
+  loadingSymbol?: string | null;
+  onAddNseStockToPreview?: (sec: NseUniverseSecurity) => void;
   onSaveStrategy: (strategy: CustomStrategyRuleSet) => void;
   onDeleteStrategy: (id: string) => void;
   onActivateForSignals: (id: string | null) => void;
@@ -59,6 +67,11 @@ export const StrategyStudioView: React.FC<StrategyStudioViewProps> = ({
   activeStrategyId,
   baseSignals,
   sectorMetrics,
+  fullUniverse = null,
+  loadedSymbols,
+  liveQuotes,
+  loadingSymbol = null,
+  onAddNseStockToPreview,
   onSaveStrategy,
   onDeleteStrategy,
   onActivateForSignals,
@@ -331,9 +344,9 @@ export const StrategyStudioView: React.FC<StrategyStudioViewProps> = ({
               />
             </div>
 
-            <div className="p-3 bg-[#0B111A] border border-[#1E293B] rounded-md space-y-2">
+            <div className="p-3 bg-[#0B111A] border border-[#1E293B] rounded-md space-y-2.5">
               <div className="text-[11px] text-[#94A3B8]">
-                Live Scan Preview ({baseSignals.length} NSE F&amp;O Stocks)
+                Live Scan Preview ({baseSignals.length} Active NSE Stocks)
               </div>
               <div className="grid grid-cols-2 gap-3 font-mono tabular-nums">
                 <div>
@@ -351,6 +364,20 @@ export const StrategyStudioView: React.FC<StrategyStudioViewProps> = ({
                   .map((s) => `${s.symbol} (${s.action})`)
                   .join(', ') || 'None matching current strict filters'}
               </div>
+              {fullUniverse && loadedSymbols && onAddNseStockToPreview && (
+                <div className="pt-1 border-t border-[#1E293B]">
+                  <NseSymbolPicker
+                    universe={fullUniverse}
+                    loadedSymbols={loadedSymbols}
+                    liveQuotes={liveQuotes}
+                    loadingSymbol={loadingSymbol}
+                    mode="add"
+                    ariaLabel="Test any NSE stock on this strategy"
+                    placeholder={`+ Test any of ${fullUniverse.totalCount.toLocaleString('en-IN')} NSE stocks...`}
+                    onSelectSecurity={(sec) => onAddNseStockToPreview(sec)}
+                  />
+                </div>
+              )}
             </div>
           </div>
 

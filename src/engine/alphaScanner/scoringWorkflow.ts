@@ -1,6 +1,6 @@
 import { CustomStrategyRuleSet } from '../customStrategy';
 import { calculateATR, round2 } from '../indicators';
-import { NSE_FO_UNIVERSE } from '../nseUniverse';
+import { ALLOWED_SYMBOLS, getAllActiveInstrumentMetas } from '../nseUniverse';
 import {
   DEFAULT_TRADING_AI_MODULES,
   aggregateDailyToWeekly,
@@ -137,7 +137,9 @@ export function runAlphaScannerPipeline(
   const qualifyingSectors = sectorRankings.filter((s) => s.qualifies).map((s) => s.sector);
 
   const scannedStocks: AlphaStockScanResult[] = [];
-  const stockMetas = NSE_FO_UNIVERSE.filter((m) => m.sector !== 'Index');
+  const stockMetas = getAllActiveInstrumentMetas(input.extraMetas).filter(
+    (m) => m.sector !== 'Index'
+  );
 
   for (const meta of stockMetas) {
     const dailyBars = input.instruments[meta.symbol];
@@ -176,7 +178,7 @@ export function runAlphaScannerPipeline(
       reason: 'Sector benchmark unavailable.',
     };
 
-    // Module 3 — Individual Stock Rotation (using real NSE Sectoral Index Weights)
+    // Module 3 — Individual Stock Rotation (using real NSE Sectoral Index Weights + dynamic NSE members)
     const stockRot = evaluateStockRotationForSector({
       symbol: meta.symbol,
       sector: meta.sector,
@@ -185,6 +187,7 @@ export function runAlphaScannerPipeline(
       sectorBars: input.sectorBenchmarks[meta.sector],
       cfg: config.stockRotation,
       eligibleSide,
+      isDynamicNseMember: !ALLOWED_SYMBOLS.has(meta.symbol),
     });
 
     // Modules 4 & 5 — Multi-TF Order Blocks + Royston Volume Confirmation

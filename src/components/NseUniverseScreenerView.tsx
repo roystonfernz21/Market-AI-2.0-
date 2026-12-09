@@ -3,11 +3,13 @@ import {
   ArrowDownUp,
   ChevronLeft,
   ChevronRight,
+  Download,
   FlaskConical,
   LineChart,
   Loader2,
   RefreshCw,
   Search,
+  ShieldCheck,
 } from 'lucide-react';
 import {
   NseFullUniversePayload,
@@ -17,15 +19,21 @@ import {
   filterAndSortNseUniverse,
 } from '../engine/nseFullUniverse';
 import { LiveQuoteTick } from '../engine/liveStream';
+import { TradeSignal } from '../engine/types';
+
+export type NseSecurityDestination = 'chart' | 'backtest' | 'alpha' | 'risk' | 'strategy';
 
 interface NseUniverseScreenerViewProps {
   universe: NseFullUniversePayload | null;
   loading: boolean;
   loadingSymbol: string | null;
+  batchLoading?: boolean;
   loadedSymbols: Set<string>;
   liveQuotes: Record<string, LiveQuoteTick>;
+  signals?: TradeSignal[];
   onRefreshUniverse: () => void;
-  onOpenSecurity: (sec: NseUniverseSecurity, destination: 'chart' | 'backtest') => void;
+  onBatchLoadSecurities?: (secs: NseUniverseSecurity[]) => void;
+  onOpenSecurity: (sec: NseUniverseSecurity, destination: NseSecurityDestination) => void;
 }
 
 const PAGE_SIZE = 50;
@@ -44,9 +52,12 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
   universe,
   loading,
   loadingSymbol,
+  batchLoading = false,
   loadedSymbols,
   liveQuotes,
+  signals = [],
   onRefreshUniverse,
+  onBatchLoadSecurities,
   onOpenSecurity,
 }) => {
   const [search, setSearch] = useState('');
@@ -55,6 +66,11 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
   const [sortBy, setSortBy] = useState<NseUniverseSortKey>('turnover');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
+
+  const signalBySymbol = useMemo(
+    () => new Map(signals.map((s) => [s.symbol, s])),
+    [signals]
+  );
 
   const filteredSecurities = useMemo(() => {
     if (!universe) return [];
@@ -101,15 +117,40 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={onRefreshUniverse}
-          disabled={loading}
-          className="h-8 px-3 text-xs font-medium text-[#E2E8F0] bg-[#0B111A] border border-[#1E293B] hover:border-[#38BDF8]/60 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
-        >
-          <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
-          {loading ? 'Syncing NSE Archives...' : 'Refresh NSE Directory'}
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {onBatchLoadSecurities && filteredSecurities.length > 0 && (
+            <button
+              type="button"
+              disabled={batchLoading}
+              onClick={() => {
+                const unloaded = filteredSecurities
+                  .filter((s) => s.securityType !== 'INDEX' && !loadedSymbols.has(s.symbol))
+                  .slice(0, 10);
+                if (unloaded.length > 0) {
+                  onBatchLoadSecurities(unloaded);
+                }
+              }}
+              className="h-8 px-3 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+              title="Fetch live 2Y candles for top 10 filtered NSE securities and link them into Swing Scanner, Alpha 18-Step, Market Pulse, Strategy Builder & Backtest Lab"
+            >
+              {batchLoading ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              {batchLoading ? 'Loading into Tools...' : 'Load Top 10 into All Tools'}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onRefreshUniverse}
+            disabled={loading}
+            className="h-8 px-3 text-xs font-medium text-[#E2E8F0] bg-[#0B111A] border border-[#1E293B] hover:border-[#38BDF8]/60 rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            {loading ? 'Syncing NSE Archives...' : 'Refresh NSE Directory'}
+          </button>
+        </div>
       </div>
 
       {/* Freshness & Breadth KPI Strip */}
@@ -346,6 +387,7 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                 const chgPct = live ? live.changePct : sec.changePct;
                 const isBusy = loadingSymbol === sec.symbol;
                 const isLoaded = loadedSymbols.has(sec.symbol);
+                const sig = signalBySymbol.get(sec.symbol);
 
                 return (
                   <tr
@@ -353,7 +395,7 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                     className="hover:bg-[#1E293B]/45 transition-colors"
                   >
                     <td className="py-2.5 px-3 font-sans max-w-[260px]">
-                      <div className="flex items-center gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap">
                         <button
                           type="button"
                           onClick={() => onOpenSecurity(sec, 'chart')}
@@ -365,7 +407,20 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                           <span className="text-[10px] font-mono text-[#38BDF8]">F&amp;O</span>
                         )}
                         {isLoaded && !sec.isFoCore && (
-                          <span className="text-[10px] font-mono text-[#22C55E]">LOADED</span>
+                          <span className="text-[10px] font-mono text-[#22C55E]">LINKED</span>
+                        )}
+                        {sig && (
+                          <span
+                            className={`text-[10px] font-mono font-semibold ${
+                              sig.action === 'BUY'
+                                ? 'text-[#22C55E]'
+                                : sig.action === 'SELL'
+                                  ? 'text-[#EF4444]'
+                                  : 'text-[#94A3B8]'
+                            }`}
+                          >
+                            {sig.action} {sig.confidence}%
+                          </span>
                         )}
                       </div>
                       <div className="text-[11px] text-[#94A3B8] truncate" title={sec.name}>
@@ -446,6 +501,16 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                         >
                           <FlaskConical className="w-3 h-3" />
                           Test
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => onOpenSecurity(sec, 'risk')}
+                          className="px-2 py-1 text-[11px] font-sans font-medium bg-[#0B111A] hover:bg-[#1E293B] border border-[#1E293B] text-[#CBD5E1] hover:text-white rounded inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                          title="Load live candles and open Risk Sizer for this NSE security"
+                        >
+                          <ShieldCheck className="w-3 h-3" />
+                          Risk
                         </button>
                       </div>
                     </td>

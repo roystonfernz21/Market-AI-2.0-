@@ -87,6 +87,96 @@ export const SECTOR_BENCHMARK_SYMBOLS: Partial<Record<SectorName, string>> = {
 
 export const ALLOWED_SYMBOLS = new Set<string>(NSE_FO_UNIVERSE.map((m) => m.symbol));
 
+const coreUniverseMap = new Map<string, InstrumentMeta>(
+  NSE_FO_UNIVERSE.map((item) => [item.symbol, item])
+);
+const dynamicInstrumentRegistry = new Map<string, InstrumentMeta>();
+const directoryInstrumentRegistry = new Map<string, InstrumentMeta>();
+
+export function computeStrikeStep(price: number): number {
+  if (!Number.isFinite(price) || price <= 0) return 10;
+  if (price >= 5000) return 100;
+  if (price >= 1500) return 50;
+  if (price >= 400) return 10;
+  if (price >= 100) return 5;
+  return 2;
+}
+
+export function createDefaultInstrumentMeta(
+  rawSymbol: string,
+  basePrice = 500,
+  sector: SectorName = 'Infra & Telecom'
+): InstrumentMeta {
+  const symbol = rawSymbol.toUpperCase().trim();
+  const safePrice = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 500;
+  return {
+    symbol,
+    yahooSymbol: `${symbol}.NS`,
+    name: symbol,
+    sector,
+    lotSize: 1,
+    strikeStep: computeStrikeStep(safePrice),
+    weightInPortfolio: 4,
+    basePrice: safePrice,
+  };
+}
+
+export function registerDynamicInstrumentMeta(meta: InstrumentMeta): void {
+  const sym = meta.symbol.toUpperCase().trim();
+  if (!sym || coreUniverseMap.has(sym)) return;
+  dynamicInstrumentRegistry.set(sym, { ...meta, symbol: sym });
+}
+
+export function registerNseUniverseDirectory(
+  securities: Array<{
+    symbol: string;
+    yahooSymbol: string;
+    name: string;
+    sector: SectorName;
+    marketLot: number;
+    ltp: number | null;
+  }>
+): void {
+  for (const sec of securities) {
+    const sym = sec.symbol.toUpperCase().trim();
+    if (!sym || coreUniverseMap.has(sym)) continue;
+    const price = sec.ltp && sec.ltp > 0 ? sec.ltp : 500;
+    directoryInstrumentRegistry.set(sym, {
+      symbol: sym,
+      yahooSymbol: sec.yahooSymbol || `${sym}.NS`,
+      name: sec.name || sym,
+      sector: sec.sector || 'Infra & Telecom',
+      lotSize: Math.max(1, sec.marketLot || 1),
+      strikeStep: computeStrikeStep(price),
+      weightInPortfolio: 4,
+      basePrice: price,
+    });
+  }
+}
+
+export function getDynamicInstrumentMetas(): InstrumentMeta[] {
+  return Array.from(dynamicInstrumentRegistry.values());
+}
+
+export function getAllActiveInstrumentMetas(extraMetas?: InstrumentMeta[]): InstrumentMeta[] {
+  const map = new Map<string, InstrumentMeta>();
+  for (const m of NSE_FO_UNIVERSE) map.set(m.symbol, m);
+  for (const m of dynamicInstrumentRegistry.values()) {
+    if (!map.has(m.symbol)) map.set(m.symbol, m);
+  }
+  if (extraMetas) {
+    for (const m of extraMetas) {
+      if (!map.has(m.symbol)) map.set(m.symbol, m);
+    }
+  }
+  return Array.from(map.values());
+}
+
 export function getInstrumentMeta(symbol: string): InstrumentMeta | undefined {
-  return NSE_FO_UNIVERSE.find((item) => item.symbol === symbol);
+  const sym = symbol.toUpperCase().trim();
+  return (
+    coreUniverseMap.get(sym) ??
+    dynamicInstrumentRegistry.get(sym) ??
+    directoryInstrumentRegistry.get(sym)
+  );
 }
