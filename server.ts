@@ -46,6 +46,7 @@ import {
   RrgConstituentsApiPayload,
   RrgSectorId,
   RrgSectorsApiPayload,
+  buildCompositeBarsFromReturnChain,
 } from './src/engine/stockMojoRrg';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -340,105 +341,17 @@ const cachedRrgConstituents = new Map<
 >();
 const rrgConstituentBarsCache = new Map<string, { expiresAt: number; bars: OhlcBar[] }>();
 
-function buildNormalizedCompositeBars(constituentBarLists: OhlcBar[][]): OhlcBar[] | null {
-  const validLists = constituentBarLists.filter((list) => list.length >= 40);
-  if (validLists.length < 3) return null;
-
-  // Map each stock's bars by ISO date and collect all trading dates
-  const stockMaps = validLists.map((bars) => {
-    const m = new Map<string, OhlcBar>();
-    for (const b of bars) m.set(b.time, b);
-    return m;
-  });
-
-  const dateCounts = new Map<string, { count: number; ts: number; vol: number }>();
-  for (const bars of validLists) {
-    for (const b of bars) {
-      const curr = dateCounts.get(b.time) ?? { count: 0, ts: b.timestamp, vol: 0 };
-      curr.count += 1;
-      curr.vol += b.volume;
-      dateCounts.set(b.time, curr);
-    }
-  }
-
-  // Require at least 60% of constituents on a given date to prevent thin-day noise
-  const minCount = Math.max(3, Math.ceil(validLists.length * 0.6));
-  const sortedDates = Array.from(dateCounts.entries())
-    .filter(([, agg]) => agg.count >= minCount)
-    .sort((a, b) => a[0].localeCompare(b[0]));
-
-  if (sortedDates.length < 40) return null;
-
-  // Chain-compound equal-weighted daily returns (immune to individual constituent dropout on any date)
-  const out: OhlcBar[] = [];
-  let level = 100;
-
-  for (let i = 0; i < sortedDates.length; i++) {
-    const [time, meta] = sortedDates[i];
-    if (i === 0) {
-      out.push({
-        time,
-        timestamp: meta.ts,
-        open: 100,
-        high: 100.5,
-        low: 99.5,
-        close: 100,
-        volume: Math.round(meta.vol),
-      });
-      continue;
-    }
-
-    const prevTime = sortedDates[i - 1][0];
-    let retCloseSum = 0;
-    let retOpenSum = 0;
-    let retHighSum = 0;
-    let retLowSum = 0;
-    let matched = 0;
-
-    for (const m of stockMaps) {
-      const curr = m.get(time);
-      const prev = m.get(prevTime);
-      if (curr && prev && prev.close > 0 && curr.close > 0) {
-        retCloseSum += (curr.close - prev.close) / prev.close;
-        retOpenSum += (curr.open - prev.close) / prev.close;
-        retHighSum += (curr.high - prev.close) / prev.close;
-        retLowSum += (curr.low - prev.close) / prev.close;
-        matched++;
-      }
-    }
-
-    if (matched === 0) continue;
-    const prevLevel = level;
-    const avgCloseRet = retCloseSum / matched;
-    const avgOpenRet = retOpenSum / matched;
-    const avgHighRet = retHighSum / matched;
-    const avgLowRet = retLowSum / matched;
-
-    const open = Number((prevLevel * (1 + avgOpenRet)).toFixed(2));
-    const close = Number((prevLevel * (1 + avgCloseRet)).toFixed(2));
-    const high = Number(Math.max(open, close, prevLevel * (1 + avgHighRet)).toFixed(2));
-    const low = Number(Math.min(open, close, prevLevel * (1 + avgLowRet)).toFixed(2));
-    level = close;
-
-    out.push({
-      time,
-      timestamp: meta.ts,
-      open,
-      high,
-      low,
-      close,
-      volume: Math.round(meta.vol),
-    });
-  }
-
-  return out.length >= 40 ? out : null;
-}
-
 async function fetchCachedStockDailyBars(symbol: string): Promise<OhlcBar[] | null> {
   const sym = symbol.toUpperCase().trim();
   const cached = rrgConstituentBarsCache.get(sym);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.bars;
+  }
+  // Reuse already-fetched 2y daily bars from live market overview if present
+  const fromOverview = cachedOverview?.payload.instruments?.[sym];
+  if (fromOverview && fromOverview.length >= 40 && cachedOverview?.payload.source === 'NSE_YAHOO_LIVE') {
+    rrgConstituentBarsCache.set(sym, { expiresAt: Date.now() + 15 * 60_000, bars: fromOverview });
+    return fromOverview;
   }
   const bars = await fetchYahooCandles(`${sym}.NS`, '2y', '1d');
   if (bars && bars.length >= 30) {
@@ -447,6 +360,17 @@ async function fetchCachedStockDailyBars(symbol: string): Promise<OhlcBar[] | nu
   }
   return null;
 }
+
+const OVERVIEW_TO_RRG_SECTOR_MAP: Partial<Record<RrgSectorId, string>> = {
+  AUTO: 'Auto',
+  IT: 'IT',
+  PHARMA: 'Pharma',
+  FMCG: 'FMCG',
+  ENERGY: 'Energy',
+  METAL: 'Metal',
+  INFRA: 'Infra',
+  FINNIFTY: 'Finance',
+};
 
 async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsApiPayload> {
   const now = Date.now();
@@ -461,53 +385,92 @@ async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsAp
     const series: Record<string, OhlcBar[]> = {};
     let liveCount = 0;
 
-    // 1. Fetch all direct Yahoo index/ETF feeds (22 of 25 indices) in fast bounded batches
-    const directDefs = RRG_INDEX_DEFINITIONS.filter((d) => Boolean(d.yahooSymbol));
-    for (let i = 0; i < directDefs.length; i += 8) {
-      const batch = directDefs.slice(i, i + 8);
-      await Promise.allSettled(
-        batch.map(async (def) => {
-          if (!def.yahooSymbol) return;
-          const bars = await fetchYahooCandles(def.yahooSymbol, '2y', '1d');
-          if (bars && bars.length >= 40) {
-            series[def.id] = bars;
-            liveCount++;
-          }
-        })
-      );
+    // 0. Instant zero-latency reuse from cachedOverview if live
+    if (!forceRefresh && cachedOverview?.payload.source === 'NSE_YAHOO_LIVE') {
+      const ov = cachedOverview.payload;
+      if (ov.instruments.NIFTY?.length >= 40) {
+        series.NIFTY = ov.instruments.NIFTY;
+        liveCount++;
+      }
+      if (ov.instruments.BANKNIFTY?.length >= 40) {
+        series.BANKNIFTY = ov.instruments.BANKNIFTY;
+        liveCount++;
+      }
+      for (const [rrgId, secKey] of Object.entries(OVERVIEW_TO_RRG_SECTOR_MAP)) {
+        if (!secKey) continue;
+        const bars = ov.sectorBenchmarks[secKey];
+        if (bars && bars.length >= 40) {
+          series[rrgId] = bars;
+          liveCount++;
+        }
+      }
     }
 
-    // 2. Synthesize live equal-normalized composites for indices without direct Yahoo tickers
-    //    (COMMODITIES, CONSR_DURBL, MEDIA) or any feed that transiently failed
-    const compositeDefs = RRG_INDEX_DEFINITIONS.filter((d) => !series[d.id]);
-    if (compositeDefs.length > 0 && liveCount > 0) {
-      const neededSymbols = new Set<string>();
-      for (const def of compositeDefs) {
-        for (const sym of def.fallbackConstituents.slice(0, 10)) {
-          neededSymbols.add(sym);
+    // 1. Fetch all remaining direct Yahoo index/ETF feeds AND composite constituent baskets IN PARALLEL
+    //    (keeps total wall-clock latency to ~2-4s even on Render Free Tier instead of 7 sequential rounds)
+    const directDefsToFetch = RRG_INDEX_DEFINITIONS.filter(
+      (d) => Boolean(d.yahooSymbol) && !series[d.id]
+    );
+    const knownCompositeDefs = RRG_INDEX_DEFINITIONS.filter((d) => !d.yahooSymbol && !series[d.id]);
+    const compositeStockSymbols = new Set<string>();
+    for (const def of knownCompositeDefs) {
+      for (const sym of def.fallbackConstituents.slice(0, 10)) {
+        compositeStockSymbols.add(sym);
+      }
+    }
+
+    const fetchedStocks = new Map<string, OhlcBar[]>();
+
+    const allJobs: Array<() => Promise<void>> = [
+      ...directDefsToFetch.map((def) => async () => {
+        if (!def.yahooSymbol) return;
+        const bars = await fetchYahooCandles(def.yahooSymbol, '2y', '1d');
+        if (bars && bars.length >= 40) {
+          series[def.id] = bars;
+          liveCount++;
+        }
+      }),
+      ...Array.from(compositeStockSymbols).map((sym) => async () => {
+        const bars = await fetchCachedStockDailyBars(sym);
+        if (bars && bars.length >= 40) {
+          fetchedStocks.set(sym, bars);
+        }
+      }),
+    ];
+
+    for (let i = 0; i < allJobs.length; i += 14) {
+      await Promise.allSettled(allJobs.slice(i, i + 14).map((fn) => fn()));
+    }
+
+    // 2. Build live chain-compounded composites for COMMODITIES, CONSR_DURBL, MEDIA + any direct Yahoo symbol that failed
+    const missingDefs = RRG_INDEX_DEFINITIONS.filter((d) => !series[d.id]);
+    if (missingDefs.length > 0 && liveCount > 0) {
+      const extraSymbols = new Set<string>();
+      for (const def of missingDefs) {
+        for (const sym of def.fallbackConstituents.slice(0, 8)) {
+          if (!fetchedStocks.has(sym)) extraSymbols.add(sym);
+        }
+      }
+      if (extraSymbols.size > 0) {
+        const extraArr = Array.from(extraSymbols);
+        for (let i = 0; i < extraArr.length; i += 14) {
+          await Promise.allSettled(
+            extraArr.slice(i, i + 14).map(async (sym) => {
+              const bars = await fetchCachedStockDailyBars(sym);
+              if (bars && bars.length >= 40) {
+                fetchedStocks.set(sym, bars);
+              }
+            })
+          );
         }
       }
 
-      const fetchedStocks = new Map<string, OhlcBar[]>();
-      const symList = Array.from(neededSymbols);
-      for (let i = 0; i < symList.length; i += 8) {
-        const batch = symList.slice(i, i + 8);
-        await Promise.allSettled(
-          batch.map(async (sym) => {
-            const bars = await fetchCachedStockDailyBars(sym);
-            if (bars && bars.length >= 40) {
-              fetchedStocks.set(sym, bars);
-            }
-          })
-        );
-      }
-
-      for (const def of compositeDefs) {
+      for (const def of missingDefs) {
         const lists = def.fallbackConstituents
           .slice(0, 10)
           .map((sym) => fetchedStocks.get(sym))
           .filter((b): b is OhlcBar[] => Boolean(b));
-        const composite = buildNormalizedCompositeBars(lists);
+        const composite = buildCompositeBarsFromReturnChain(lists, 2);
         if (composite) {
           series[def.id] = composite;
           liveCount++;
@@ -515,18 +478,16 @@ async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsAp
       }
     }
 
-    // 3. Deterministic offline fallback ONLY if upstream Yahoo is unreachable
-    if (!series.NIFTY || liveCount < 10) {
-      for (const def of RRG_INDEX_DEFINITIONS) {
-        if (!series[def.id]) {
-          series[def.id] = generateFallbackSeries(
-            `RRG_${def.id}`,
-            def.id === 'NIFTY' ? 24800 : def.id === 'SENSEX' ? 81500 : 18500,
-            'Index',
-            480,
-            '1d'
-          );
-        }
+    // 3. Deterministic offline fallback ONLY for any still-missing series when upstream is unreachable
+    for (const def of RRG_INDEX_DEFINITIONS) {
+      if (!series[def.id]) {
+        series[def.id] = generateFallbackSeries(
+          `RRG_${def.id}`,
+          def.id === 'NIFTY' ? 24800 : def.id === 'SENSEX' ? 81500 : 18500,
+          'Index',
+          480,
+          '1d'
+        );
       }
     }
 
@@ -709,7 +670,7 @@ async function buildMarketOverview(forceRefresh = false): Promise<MarketOverview
 
     const sectorJobs = Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
       if (!ySym) return;
-      const bars = await fetchYahooCandles(ySym, '1y', '1d');
+      const bars = await fetchYahooCandles(ySym, '2y', '1d');
       if (bars) {
         sectorBenchmarks[sector] = bars;
       }
@@ -1885,10 +1846,15 @@ async function startServer() {
 
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`MarketLab NSE Terminal running on http://localhost:${PORT}`);
-    // Pre-warm the 2,700+ official NSE securities directory in background so first lookup is instant
+    // Pre-warm the 2,700+ official NSE securities directory and 24-sector RRG cache in background
     void fetchNseFullUniverse(false).catch(() => {
       // Non-fatal warmup fallback
     });
+    setTimeout(() => {
+      void fetchRrgSectorsSeries(false).catch(() => {
+        // Non-fatal warmup fallback
+      });
+    }, 1500);
   });
 }
 

@@ -574,12 +574,29 @@ export default function App() {
   useEffect(() => {
     loadMarketData(false);
     void loadFullNseUniverse(false);
-    void loadRrgSectors(false);
+    const rrgWarmTimer = window.setTimeout(() => {
+      void loadRrgSectors(false);
+    }, 600);
     const interval = setInterval(() => {
       loadMarketData(false);
     }, 60_000);
-    return () => clearInterval(interval);
+    return () => {
+      window.clearTimeout(rrgWarmTimer);
+      clearInterval(interval);
+    };
   }, [loadMarketData, loadFullNseUniverse, loadRrgSectors]);
+
+  // If initial /api/market/rrg-sectors missed during Render cold-start/deploy, retry cleanly on entering Sector & Heatmap
+  const lastRrgTabRetryRef = useRef<number>(0);
+  useEffect(() => {
+    if (activeTab !== 'rotation') return;
+    if (rrgSectorsPayload && Object.keys(rrgSectorsPayload.series).length >= 20) return;
+    if (loadingRrgSectors) return;
+    const now = Date.now();
+    if (now - lastRrgTabRetryRef.current < 8000) return;
+    lastRrgTabRetryRef.current = now;
+    void loadRrgSectors(false);
+  }, [activeTab, rrgSectorsPayload, loadingRrgSectors, loadRrgSectors]);
 
   // Real-time WebSocket market stream with requestAnimationFrame coalescing & auto-reconnect
   useEffect(() => {
@@ -2331,6 +2348,7 @@ export default function App() {
                   sectors={sectorMetrics}
                   alphaSectorRankings={alphaScanOutput.sectorRankings}
                   instruments={marketData?.instruments ?? {}}
+                  sectorBenchmarks={marketData?.sectorBenchmarks ?? {}}
                   rrgPayload={rrgSectorsPayload}
                   loadingRrg={loadingRrgSectors}
                   onRefreshRrg={() => void loadRrgSectors(true)}

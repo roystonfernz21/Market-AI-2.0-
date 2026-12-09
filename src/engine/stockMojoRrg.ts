@@ -596,6 +596,179 @@ export function computeStockMojoJdkRrgSeries(
 }
 
 /**
+ * Chain-compounds equal-weighted daily returns across a basket of constituent OHLCV series.
+ * Immune to single-day constituent dropout jumps (unlike naive level averaging).
+ */
+export function buildCompositeBarsFromReturnChain(
+  constituentBarLists: OhlcBar[][],
+  minConstituents = 2
+): OhlcBar[] | null {
+  const validLists = constituentBarLists.filter((list) => list.length >= 30);
+  if (validLists.length < minConstituents) return null;
+
+  const stockMaps = validLists.map((bars) => {
+    const m = new Map<string, OhlcBar>();
+    for (const b of bars) m.set(b.time, b);
+    return m;
+  });
+
+  const dateCounts = new Map<string, { count: number; ts: number; vol: number }>();
+  for (const bars of validLists) {
+    for (const b of bars) {
+      const curr = dateCounts.get(b.time) ?? { count: 0, ts: b.timestamp, vol: 0 };
+      curr.count += 1;
+      curr.vol += b.volume;
+      dateCounts.set(b.time, curr);
+    }
+  }
+
+  const minCount = Math.max(minConstituents, Math.ceil(validLists.length * 0.55));
+  const sortedDates = Array.from(dateCounts.entries())
+    .filter(([, agg]) => agg.count >= minCount)
+    .sort((a, b) => a[0].localeCompare(b[0]));
+
+  if (sortedDates.length < 30) return null;
+
+  const out: OhlcBar[] = [];
+  let level = 100;
+
+  for (let i = 0; i < sortedDates.length; i++) {
+    const [time, meta] = sortedDates[i];
+    if (i === 0) {
+      out.push({
+        time,
+        timestamp: meta.ts,
+        open: 100,
+        high: 100.5,
+        low: 99.5,
+        close: 100,
+        volume: Math.round(meta.vol),
+      });
+      continue;
+    }
+
+    const prevTime = sortedDates[i - 1][0];
+    let retCloseSum = 0;
+    let retOpenSum = 0;
+    let retHighSum = 0;
+    let retLowSum = 0;
+    let matched = 0;
+
+    for (const m of stockMaps) {
+      const curr = m.get(time);
+      const prev = m.get(prevTime);
+      if (curr && prev && prev.close > 0 && curr.close > 0) {
+        retCloseSum += (curr.close - prev.close) / prev.close;
+        retOpenSum += (curr.open - prev.close) / prev.close;
+        retHighSum += (curr.high - prev.close) / prev.close;
+        retLowSum += (curr.low - prev.close) / prev.close;
+        matched++;
+      }
+    }
+
+    if (matched === 0) continue;
+    const prevLevel = level;
+    const open = Number((prevLevel * (1 + retOpenSum / matched)).toFixed(2));
+    const close = Number((prevLevel * (1 + retCloseSum / matched)).toFixed(2));
+    const high = Number(Math.max(open, close, prevLevel * (1 + retHighSum / matched)).toFixed(2));
+    const low = Number(Math.min(open, close, prevLevel * (1 + retLowSum / matched)).toFixed(2));
+    level = close;
+
+    out.push({
+      time,
+      timestamp: meta.ts,
+      open,
+      high,
+      low,
+      close,
+      volume: Math.round(meta.vol),
+    });
+  }
+
+  return out.length >= 30 ? out : null;
+}
+
+const OVERVIEW_SECTOR_BENCHMARK_BRIDGE: Partial<Record<RrgSectorId, string>> = {
+  BANKNIFTY: 'Banking',
+  FINNIFTY: 'Finance',
+  AUTO: 'Auto',
+  IT: 'IT',
+  PHARMA: 'Pharma',
+  HEALTHCARE: 'Pharma',
+  FMCG: 'FMCG',
+  ENERGY: 'Energy',
+  METAL: 'Metal',
+  INFRA: 'Infra',
+};
+
+/**
+ * Builds a live client-side RRG sector map directly from /api/market/overview's
+ * already-loaded instruments & sectorBenchmarks so the RRG never collapses to 1/1
+ * when /api/market/rrg-sectors is still deploying, cold-starting, or partially throttled.
+ */
+export function buildClientBridgeRrgSeries(
+  instruments: Record<string, OhlcBar[]>,
+  sectorBenchmarks: Record<string, OhlcBar[]>
+): Record<string, OhlcBar[]> {
+  const bridged: Record<string, OhlcBar[]> = {};
+
+  if ((instruments.NIFTY?.length ?? 0) >= 30) {
+    bridged.NIFTY = instruments.NIFTY;
+  }
+  if ((instruments.BANKNIFTY?.length ?? 0) >= 30) {
+    bridged.BANKNIFTY = instruments.BANKNIFTY;
+  }
+
+  for (const def of RRG_INDEX_DEFINITIONS) {
+    if (bridged[def.id]) continue;
+
+    // 1. Direct match from /api/market/overview sectorBenchmarks
+    const overviewKey = OVERVIEW_SECTOR_BENCHMARK_BRIDGE[def.id];
+    if (overviewKey && (sectorBenchmarks[overviewKey]?.length ?? 0) >= 30) {
+      bridged[def.id] = sectorBenchmarks[overviewKey];
+      continue;
+    }
+
+    // 2. Chain-compounded live basket from any matching F&O constituents already loaded
+    const matchingBars = def.fallbackConstituents
+      .map((sym) => instruments[sym])
+      .filter((b): b is OhlcBar[] => Boolean(b && b.length >= 30));
+
+    if (matchingBars.length >= 2) {
+      const comp = buildCompositeBarsFromReturnChain(matchingBars, 2);
+      if (comp) {
+        bridged[def.id] = comp;
+      }
+    } else if (matchingBars.length === 1) {
+      bridged[def.id] = matchingBars[0];
+    }
+  }
+
+  return bridged;
+}
+
+/**
+ * Merges live /api/market/rrg-sectors feeds on top of the client bridge from /api/market/overview.
+ * Primary server feeds always take precedence; bridge seamlessly fills any unreturned or loading sectors.
+ */
+export function mergeRrgSeriesWithBridge(
+  primarySeries: Record<string, OhlcBar[]> | null | undefined,
+  instruments: Record<string, OhlcBar[]>,
+  sectorBenchmarks: Record<string, OhlcBar[]>
+): Record<string, OhlcBar[]> {
+  const bridge = buildClientBridgeRrgSeries(instruments, sectorBenchmarks);
+  if (!primarySeries) return bridge;
+
+  const merged: Record<string, OhlcBar[]> = { ...bridge };
+  for (const [key, bars] of Object.entries(primarySeries)) {
+    if (Array.isArray(bars) && bars.length >= 30) {
+      merged[key] = bars;
+    }
+  }
+  return merged;
+}
+
+/**
  * Builds the complete StockMojo RRG dataset for either "All Sectors" (all 24 NSE sectors/indices)
  * OR constituent drill-down for any chosen index/sector.
  */

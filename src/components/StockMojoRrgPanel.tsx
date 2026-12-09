@@ -26,6 +26,7 @@ import {
   buildStockMojoRrgDataset,
   computeRrgViewportBounds,
   formatShortRrgDate,
+  mergeRrgSeriesWithBridge,
   sliceRrgAtCursor,
 } from '../engine/stockMojoRrg';
 import { OhlcBar, RotationQuadrant } from '../engine/types';
@@ -35,6 +36,7 @@ interface StockMojoRrgPanelProps {
   loadingRrg: boolean;
   onRefreshRrg: () => void;
   instruments: Record<string, OhlcBar[]>;
+  sectorBenchmarks: Record<string, OhlcBar[]>;
   timeframe: RrgTimeframe;
   onTimeframeChange: (tf: RrgTimeframe) => void;
   benchmark: RrgBenchmarkId;
@@ -96,6 +98,7 @@ export const StockMojoRrgPanel: React.FC<StockMojoRrgPanelProps> = ({
   loadingRrg,
   onRefreshRrg,
   instruments,
+  sectorBenchmarks,
   timeframe,
   onTimeframeChange,
   benchmark,
@@ -172,16 +175,10 @@ export const StockMojoRrgPanel: React.FC<StockMojoRrgPanelProps> = ({
     return localList;
   }, [scope, constituentCache, instruments]);
 
-  const effectiveRrgSeries = useMemo(() => {
-    if (rrgPayload?.series && Object.keys(rrgPayload.series).length > 0) {
-      return rrgPayload.series;
-    }
-    // Lightweight bridge before /api/market/rrg-sectors finishes first load
-    const bridge: Record<string, OhlcBar[]> = {};
-    if (instruments.NIFTY) bridge.NIFTY = instruments.NIFTY;
-    if (instruments.BANKNIFTY) bridge.BANKNIFTY = instruments.BANKNIFTY;
-    return bridge;
-  }, [rrgPayload, instruments]);
+  const effectiveRrgSeries = useMemo(
+    () => mergeRrgSeriesWithBridge(rrgPayload?.series, instruments, sectorBenchmarks),
+    [rrgPayload, instruments, sectorBenchmarks]
+  );
 
   const dataset = useMemo(
     () =>

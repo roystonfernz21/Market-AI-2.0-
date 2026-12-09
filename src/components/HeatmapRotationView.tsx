@@ -9,6 +9,7 @@ import {
   RrgTimeframe,
   buildStockMojoRrgDataset,
   computeRrgSectorTrajectoryRows,
+  mergeRrgSeriesWithBridge,
 } from '../engine/stockMojoRrg';
 import {
   OhlcBar,
@@ -24,6 +25,7 @@ interface HeatmapRotationViewProps {
   sectors: SectorRotationMetric[];
   alphaSectorRankings?: SectorRotationRrgResult[];
   instruments: Record<string, OhlcBar[]>;
+  sectorBenchmarks: Record<string, OhlcBar[]>;
   rrgPayload: RrgSectorsApiPayload | null;
   loadingRrg: boolean;
   onRefreshRrg: () => void;
@@ -50,6 +52,7 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
   sectors,
   alphaSectorRankings = [],
   instruments,
+  sectorBenchmarks,
   rrgPayload,
   loadingRrg,
   onRefreshRrg,
@@ -66,21 +69,28 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
     [alphaSectorRankings]
   );
 
-  // Unified 24-sector RRG trajectory rows derived from the exact same StockMojo JdK calculation
+  const mergedRrgSeries = useMemo(
+    () => mergeRrgSeriesWithBridge(rrgPayload?.series, instruments, sectorBenchmarks),
+    [rrgPayload, instruments, sectorBenchmarks]
+  );
+
+  // Unified RRG trajectory rows derived from the exact same StockMojo JdK calculation
   const trajectoryRows = useMemo(() => {
-    if (rrgPayload?.series && Object.keys(rrgPayload.series).length > 3) {
+    if (Object.keys(mergedRrgSeries).length > 2) {
       const tableBenchmark: RrgBenchmarkId =
         rrgBenchmark === 'SCOPE_INDEX' ? 'NIFTY' : rrgBenchmark;
       const ds = buildStockMojoRrgDataset({
-        rrgSeries: rrgPayload.series,
+        rrgSeries: mergedRrgSeries,
         timeframe: rrgTimeframe,
         benchmark: tableBenchmark,
         scope: 'ALL_SECTORS',
       });
-      return computeRrgSectorTrajectoryRows(ds);
+      if (ds.entities.length > 0) {
+        return computeRrgSectorTrajectoryRows(ds);
+      }
     }
 
-    // Fallback bridge while initial 24-sector fetch is still arriving
+    // Fallback bridge while initial overview is still loading
     return sectors.map((sec) => {
       const alphaSec = alphaSectorMap.get(sec.sector);
       return {
@@ -100,7 +110,7 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
         leaderSymbol: sec.topLeader,
       };
     });
-  }, [rrgPayload, rrgTimeframe, rrgBenchmark, sectors, alphaSectorMap]);
+  }, [mergedRrgSeries, rrgTimeframe, rrgBenchmark, sectors, alphaSectorMap]);
 
   const filteredTrajectoryRows = useMemo(
     () =>
@@ -157,6 +167,7 @@ export const HeatmapRotationView: React.FC<HeatmapRotationViewProps> = ({
         loadingRrg={loadingRrg}
         onRefreshRrg={onRefreshRrg}
         instruments={instruments}
+        sectorBenchmarks={sectorBenchmarks}
         timeframe={rrgTimeframe}
         onTimeframeChange={setRrgTimeframe}
         benchmark={rrgBenchmark}
