@@ -254,3 +254,33 @@ test('dynamic NSE stocks link into Alpha Scanner, Market Pulse, and Multi-Year P
   assert.ok(portfolioRes.equityCurve.length > 0, 'Portfolio backtest should produce an equity curve');
   assert.ok(Number.isFinite(portfolioRes.finalEquity), 'Portfolio final equity must be finite');
 });
+
+test('buildBhavcopyAnchoredSeries anchors final bars to official NSE Bhavcopy OHLCV without errors', async () => {
+  const { buildBhavcopyAnchoredSeries } = await import('./fallbackFeed');
+  const bars = buildBhavcopyAnchoredSeries({
+    symbol: 'ZYDUSLIFE',
+    sector: 'Pharma',
+    ltp: 982.45,
+    prevClose: 968.1,
+    open: 970.0,
+    high: 988.2,
+    low: 966.5,
+    volume: 1_850_000,
+    barsCount: 260,
+  });
+
+  assert.equal(bars.length, 260);
+  const prev = bars[bars.length - 2];
+  const last = bars[bars.length - 1];
+  assert.equal(prev.close, 968.1);
+  assert.equal(last.open, 970.0);
+  assert.equal(last.high, 988.2);
+  assert.equal(last.low, 966.5);
+  assert.equal(last.close, 982.45);
+  assert.equal(last.volume, 1_850_000);
+  for (let i = 1; i < bars.length; i++) {
+    assert.ok(bars[i].timestamp > bars[i - 1].timestamp, 'Timestamps must be strictly increasing');
+    assert.ok(bars[i].high >= Math.max(bars[i].open, bars[i].close));
+    assert.ok(bars[i].low <= Math.min(bars[i].open, bars[i].close));
+  }
+});

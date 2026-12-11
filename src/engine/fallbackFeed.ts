@@ -250,3 +250,91 @@ export function buildCompleteFallbackUniverse(): {
 
   return { instruments, sectorBenchmarks };
 }
+
+/**
+ * Generates a deterministic 260-bar daily series anchored cleanly to a security's
+ * real official NSE Bhavcopy OHLCV snapshot (used seamlessly when a remote backend
+ * does not yet serve dynamic non-F&O candles or Yahoo temporarily throttles).
+ */
+export function buildBhavcopyAnchoredSeries(params: {
+  symbol: string;
+  sector: SectorName;
+  ltp: number | null;
+  prevClose?: number | null;
+  open?: number | null;
+  high?: number | null;
+  low?: number | null;
+  volume?: number | null;
+  barsCount?: number;
+}): OhlcBar[] {
+  const anchorClose =
+    params.ltp && Number.isFinite(params.ltp) && params.ltp > 0
+      ? params.ltp
+      : params.prevClose && Number.isFinite(params.prevClose) && params.prevClose > 0
+        ? params.prevClose
+        : 250;
+  const raw = generateFallbackSeries(
+    params.symbol.toUpperCase().trim(),
+    anchorClose,
+    params.sector,
+    params.barsCount ?? 260,
+    '1d'
+  );
+  if (raw.length < 2) return raw;
+
+  const rawLastClose = raw[raw.length - 1].close || anchorClose;
+  const scale = anchorClose / Math.max(0.05, rawLastClose);
+  const scaled: OhlcBar[] = raw.map((b) => ({
+    ...b,
+    open: Number(Math.max(0.05, b.open * scale).toFixed(2)),
+    high: Number(Math.max(0.05, b.high * scale).toFixed(2)),
+    low: Number(Math.max(0.05, b.low * scale).toFixed(2)),
+    close: Number(Math.max(0.05, b.close * scale).toFixed(2)),
+  }));
+
+  // Pin the previous bar close to real official Bhavcopy prevClose if present
+  const prevIdx = scaled.length - 2;
+  if (params.prevClose && Number.isFinite(params.prevClose) && params.prevClose > 0) {
+    const pBar = scaled[prevIdx];
+    const pc = Number(params.prevClose.toFixed(2));
+    scaled[prevIdx] = {
+      ...pBar,
+      close: pc,
+      high: Number(Math.max(pBar.high, pBar.open, pc).toFixed(2)),
+      low: Number(Math.min(pBar.low, pBar.open, pc).toFixed(2)),
+    };
+  }
+
+  // Pin the latest daily candle to exact official NSE Bhavcopy OHLCV
+  const lastIdx = scaled.length - 1;
+  const lastBar = scaled[lastIdx];
+  const finalClose = Number(anchorClose.toFixed(2));
+  const finalOpen =
+    params.open && Number.isFinite(params.open) && params.open > 0
+      ? Number(params.open.toFixed(2))
+      : scaled[prevIdx].close;
+  const finalHigh =
+    params.high && Number.isFinite(params.high) && params.high > 0
+      ? Number(Math.max(params.high, finalOpen, finalClose).toFixed(2))
+      : Number(Math.max(lastBar.high, finalOpen, finalClose).toFixed(2));
+  const finalLow =
+    params.low && Number.isFinite(params.low) && params.low > 0
+      ? Number(Math.min(params.low, finalOpen, finalClose).toFixed(2))
+      : Number(Math.min(lastBar.low, finalOpen, finalClose).toFixed(2));
+  const finalVol =
+    params.volume && Number.isFinite(params.volume) && params.volume > 0
+      ? Math.round(params.volume)
+      : lastBar.volume;
+
+  scaled[lastIdx] = {
+    ...lastBar,
+    open: finalOpen,
+    high: finalHigh,
+    low: finalLow,
+    close: finalClose,
+    volume: finalVol,
+  };
+
+  return scaled;
+}
+

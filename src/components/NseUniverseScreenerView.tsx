@@ -195,8 +195,20 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
         </div>
         <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
           <div className="text-[11px] text-[#94A3B8]">Feed Source</div>
-          <div className="text-xs font-mono font-semibold text-[#22C55E] mt-1.5 truncate">
-            {universe?.source === 'NSE_ARCHIVES_LIVE' ? 'NSE Official Live' : 'Core Fallback'}
+          <div
+            className={`text-xs font-mono font-semibold mt-1.5 truncate ${
+              !universe
+                ? 'text-[#38BDF8]'
+                : universe.source === 'NSE_ARCHIVES_LIVE'
+                  ? 'text-[#22C55E]'
+                  : 'text-[#F59E0B]'
+            }`}
+          >
+            {!universe
+              ? 'Syncing...'
+              : universe.source === 'NSE_ARCHIVES_LIVE'
+                ? 'NSE Official Live'
+                : 'Core F&O Snapshot'}
           </div>
         </div>
       </div>
@@ -371,7 +383,21 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
               <tr>
                 <td colSpan={9} className="py-12 text-center text-[#94A3B8] font-sans">
                   <Loader2 className="w-5 h-5 animate-spin inline-block mr-2 text-[#38BDF8]" />
-                  Downloading official NSE 2,700+ equity directory &amp; latest Bhavcopy...
+                  Loading official NSE 3,487 equity &amp; ETF directory...
+                </td>
+              </tr>
+            ) : !universe || universe.securities.length === 0 ? (
+              <tr>
+                <td colSpan={9} className="py-10 text-center text-[#94A3B8] font-sans space-y-2.5">
+                  <div>NSE directory snapshot is not loaded yet.</div>
+                  <button
+                    type="button"
+                    onClick={onRefreshUniverse}
+                    className="h-8 px-3.5 text-xs font-medium text-white bg-[#2563EB] hover:bg-[#1D4ED8] rounded-md transition-colors inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Load NSE Directory
+                  </button>
                 </td>
               </tr>
             ) : pageRows.length === 0 ? (
