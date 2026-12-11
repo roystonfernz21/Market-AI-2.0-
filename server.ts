@@ -158,69 +158,73 @@ async function fetchYahooCandles(
   range = '1y',
   interval = '1d'
 ): Promise<OhlcBar[] | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
-  try {
-    const url = `${YAHOO_HOST}/v8/finance/chart/${encodeURIComponent(
-      yahooSymbol
-    )}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
+  const hosts = [YAHOO_HOST, 'https://query2.finance.yahoo.com'];
+  for (const host of hosts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    try {
+      const url = `${host}/v8/finance/chart/${encodeURIComponent(
+        yahooSymbol
+      )}?range=${encodeURIComponent(range)}&interval=${encodeURIComponent(interval)}`;
 
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarketLabNSE/1.0',
-        Accept: 'application/json',
-      },
-    });
-    if (!res.ok) return null;
+      const res = await fetch(url, {
+        signal: controller.signal,
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) MarketLabNSE/1.0',
+          Accept: 'application/json',
+        },
+      });
+      if (!res.ok) continue;
 
-    const json = (await res.json()) as YahooChartResponse;
-    const series = json?.chart?.result?.[0];
-    const timestamps = series?.timestamp;
-    const quote = series?.indicators?.quote?.[0];
-    if (!timestamps || !quote || timestamps.length < 30) return null;
+      const json = (await res.json()) as YahooChartResponse;
+      const series = json?.chart?.result?.[0];
+      const timestamps = series?.timestamp;
+      const quote = series?.indicators?.quote?.[0];
+      if (!timestamps || !quote || timestamps.length < 20) continue;
 
-    const bars: OhlcBar[] = [];
-    for (let i = 0; i < timestamps.length; i++) {
-      const open = quote.open?.[i];
-      const high = quote.high?.[i];
-      const low = quote.low?.[i];
-      const close = quote.close?.[i];
-      const volume = quote.volume?.[i] ?? 0;
+      const bars: OhlcBar[] = [];
+      for (let i = 0; i < timestamps.length; i++) {
+        const open = quote.open?.[i];
+        const high = quote.high?.[i];
+        const low = quote.low?.[i];
+        const close = quote.close?.[i];
+        const volume = quote.volume?.[i] ?? 0;
 
-      if (
-        typeof open !== 'number' ||
-        typeof high !== 'number' ||
-        typeof low !== 'number' ||
-        typeof close !== 'number' ||
-        !Number.isFinite(close) ||
-        close <= 0
-      ) {
-        continue;
+        if (
+          typeof open !== 'number' ||
+          typeof high !== 'number' ||
+          typeof low !== 'number' ||
+          typeof close !== 'number' ||
+          !Number.isFinite(close) ||
+          close <= 0
+        ) {
+          continue;
+        }
+
+        const ms = timestamps[i] * 1000;
+        const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
+        const isoDate = isIntraday
+          ? new Date(ms + 5.5 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
+          : new Date(ms).toISOString().slice(0, 10);
+        bars.push({
+          time: isoDate,
+          timestamp: ms,
+          open: Number(open.toFixed(2)),
+          high: Number(high.toFixed(2)),
+          low: Number(low.toFixed(2)),
+          close: Number(close.toFixed(2)),
+          volume: Math.max(0, Math.round(volume)),
+        });
       }
 
-      const ms = timestamps[i] * 1000;
-      const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
-      const isoDate = isIntraday
-        ? new Date(ms + 5.5 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
-        : new Date(ms).toISOString().slice(0, 10);
-      bars.push({
-        time: isoDate,
-        timestamp: ms,
-        open: Number(open.toFixed(2)),
-        high: Number(high.toFixed(2)),
-        low: Number(low.toFixed(2)),
-        close: Number(close.toFixed(2)),
-        volume: Math.max(0, Math.round(volume)),
-      });
+      if (bars.length >= 20) return bars;
+    } catch {
+      // Try next Yahoo host
+    } finally {
+      clearTimeout(timer);
     }
-
-    return bars.length >= 30 ? bars : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
   }
+  return null;
 }
 
 let cachedOverview: { expiresAt: number; payload: MarketOverviewPayload } | null = null;
