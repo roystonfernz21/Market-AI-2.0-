@@ -17,6 +17,7 @@ import {
   apiFetch,
   apiUrl,
   formatNetworkErrorMessage,
+  getApiBaseUrl,
   resolveBrokerCallbackUrl,
 } from '../engine/api';
 
@@ -180,6 +181,13 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+  const [backendOutdated, setBackendOutdated] = useState(false);
+
+  const formatOutdatedBackendMessage = useCallback(() => {
+    const base = getApiBaseUrl();
+    const target = base ? ` (${base})` : '';
+    return `The API server${target} returned HTTP 404 for /api/broker/config because it is running an older backend build. Trigger "Manual Deploy → Deploy latest commit" on Render (using Docker or "tsx server.ts") after pushing your latest GitHub changes.`;
+  }, []);
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
@@ -207,8 +215,13 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     async (hydrate = false): Promise<UserBrokerConfigPayload | null> => {
       try {
         const res = await apiFetch(apiUrl('/api/broker/config'));
+        if (res.status === 404) {
+          setBackendOutdated(true);
+          return null;
+        }
         const ct = res.headers.get('content-type') ?? '';
         if (!res.ok || !ct.includes('application/json')) return null;
+        setBackendOutdated(false);
         const data = (await res.json()) as UserBrokerConfigPayload;
         setConfig(data);
         onStatusChange?.(data);
@@ -317,6 +330,11 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
           autoConnect: true,
         }),
       });
+      if (res.status === 404) {
+        setBackendOutdated(true);
+        setErrorMsg(formatOutdatedBackendMessage());
+        return null;
+      }
       const ct = res.headers.get('content-type') ?? '';
       if (!ct.includes('application/json')) {
         setErrorMsg(
@@ -324,6 +342,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
         );
         return null;
       }
+      setBackendOutdated(false);
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
@@ -838,12 +857,12 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
               )}
 
               {/* Alerts */}
-              {errorMsg && (
+              {(errorMsg || backendOutdated) && (
                 <div
                   role="alert"
                   className="p-2.5 rounded-md bg-[#F23645]/10 border border-[#F23645]/40 text-[11px] text-[#FCA5A5]"
                 >
-                  {errorMsg}
+                  {errorMsg || formatOutdatedBackendMessage()}
                 </div>
               )}
               {noticeMsg && (
