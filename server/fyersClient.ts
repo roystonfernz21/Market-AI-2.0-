@@ -8,6 +8,9 @@ import {
   FyersSocketTickPayload,
   aggregateDailyToWeeklyBars,
   buildFyersHistoryWindows,
+  fromFyersSymbol,
+  inspectFyersJwtToken,
+  normalizeFyersToken,
   parseFyersDataSocketTick,
   parseFyersHistoryCandles,
   parseFyersQuotesResponse,
@@ -28,6 +31,17 @@ export interface FyersAuthCreds {
   accessToken: string;
 }
 
+const MAX_FYERS_QUOTES_PER_CALL = 50;
+const FYERS_AUTH_ERROR_CODES = new Set([-15, -16, -17, -8, -99, 401, 403]);
+
+function formatFyersErrorMessage(status: number, json: { s?: string; code?: number; message?: string } | null): string {
+  if (json?.message && json.message.trim()) return json.message.trim();
+  if (status === 401 || status === 403) {
+    return 'Fyers rejected your token (HTTP 401/403). Please click Login / Refresh Fyers.';
+  }
+  return `Fyers API error (HTTP ${status || 'unknown'}).`;
+}
+
 export function isFyersConfigured(): boolean {
   const clientId = (process.env['FYERS_CLIENT_ID'] ?? '').trim();
   const secretKey = (process.env['FYERS_SECRET_KEY'] ?? '').trim();
@@ -46,13 +60,18 @@ export async function verifyFyersAccessToken(
   accessToken: string
 ): Promise<{ ok: boolean; profileName?: string; fyId?: string; error?: string }> {
   const cleanId = clientId.trim();
-  const cleanToken = accessToken.trim();
+  const cleanToken = normalizeFyersToken(cleanId, accessToken);
   if (!cleanId || !cleanToken) {
     return { ok: false, error: 'Client ID and Access Token are required.' };
   }
 
+  const jwtCheck = inspectFyersJwtToken(cleanToken, cleanId);
+  if (!jwtCheck.validFormat || jwtCheck.expired) {
+    return { ok: false, error: jwtCheck.reason ?? 'Fyers token is invalid or expired.' };
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 5500);
   try {
     const profRes = await fetch(FYERS_PROFILE_URL, {
       signal: controller.signal,
@@ -63,6 +82,7 @@ export async function verifyFyersAccessToken(
     });
     const profJson = (await profRes.json().catch(() => null)) as {
       s?: string;
+      code?: number;
       message?: string;
       data?: { name?: string; fy_id?: string };
     } | null;
@@ -77,7 +97,7 @@ export async function verifyFyersAccessToken(
 
     return {
       ok: false,
-      error: profJson?.message || `Fyers returned HTTP ${profRes.status}.`,
+      error: formatFyersErrorMessage(profRes.status, profJson),
     };
   } catch (err) {
     return {
@@ -135,7 +155,7 @@ export async function exchangeFyersAuthCode(
       throw new Error(tokenJson?.message || 'Fyers rejected the authorization code.');
     }
 
-    const accessToken = tokenJson.access_token;
+    const accessToken = normalizeFyersToken(creds.clientId, tokenJson.access_token);
     const profileCheck = await verifyFyersAccessToken(creds.clientId, accessToken);
     const now = Date.now();
     const sessionData: FyersStoredSession = {
@@ -162,114 +182,223 @@ export async function exchangeFyersAuthCode(
   }
 }
 
+async function fetchFyersHistorySingleSeries(
+  fyersSym: string,
+  interval: string,
+  auth: FyersAuthCreds,
+  years: number,
+  onError?: (err: string) => void
+): Promise<{ bars: OhlcBar[]; authFailed: boolean }> {
+  const windows = buildFyersHistoryWindows(interval, Date.now(), years);
+  const authHeader = `${auth.clientId}:${auth.accessToken}`;
+  const barInterval = interval === '1wk' ? '1d' : interval;
+
+  const windowResults = await Promise.all(
+    windows.map(async (win) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 7000);
+      try {
+        const qs = new URLSearchParams({
+          symbol: fyersSym,
+          resolution: win.resolution,
+          date_format: '1',
+          range_from: win.rangeFrom,
+          range_to: win.rangeTo,
+          cont_flag: '1',
+        });
+        const res = await fetch(`${FYERS_HISTORY_URL}?${qs.toString()}`, {
+          signal: controller.signal,
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+          },
+        });
+        const json = (await res.json().catch(() => null)) as {
+          s?: string;
+          code?: number;
+          message?: string;
+          candles?: unknown[];
+        } | null;
+
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          (typeof json?.code === 'number' && FYERS_AUTH_ERROR_CODES.has(json.code))
+        ) {
+          onError?.(formatFyersErrorMessage(res.status, json));
+          return { bars: [] as OhlcBar[], authFailed: true };
+        }
+        if (!res.ok || json?.s === 'error') {
+          return { bars: [] as OhlcBar[], authFailed: false };
+        }
+        if (json?.s === 'ok' && Array.isArray(json.candles)) {
+          return { bars: parseFyersHistoryCandles(json.candles, barInterval), authFailed: false };
+        }
+        return { bars: [] as OhlcBar[], authFailed: false };
+      } catch {
+        return { bars: [] as OhlcBar[], authFailed: false };
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+
+  let authFailed = false;
+  const dedup = new Map<number, OhlcBar>();
+  for (const r of windowResults) {
+    if (r.authFailed) authFailed = true;
+    for (const bar of r.bars) {
+      dedup.set(bar.timestamp, bar);
+    }
+  }
+  const sorted = Array.from(dedup.values()).sort((a, b) => a.timestamp - b.timestamp);
+  return { bars: sorted, authFailed };
+}
+
 export async function fetchFyersHistoryCandles(
   symbol: string,
   interval: string,
   series = 'EQ',
-  explicitAuth?: FyersAuthCreds
+  explicitAuth?: FyersAuthCreds,
+  opts?: { years?: number; onError?: (err: string) => void }
 ): Promise<OhlcBar[] | null> {
-  const session = explicitAuth ?? getFyersSession();
-  if (!session || !session.clientId || !session.accessToken) return null;
+  const rawSession = explicitAuth ?? getFyersSession();
+  if (!rawSession || !rawSession.clientId || !rawSession.accessToken) return null;
 
-  const fyersSym = toFyersSymbol(symbol, series);
-  if (!fyersSym) return null;
+  const cleanId = rawSession.clientId.trim();
+  const cleanToken = normalizeFyersToken(cleanId, rawSession.accessToken);
+  if (!cleanId || !cleanToken) return null;
 
-  const windows = buildFyersHistoryWindows(interval);
-  const allBars: OhlcBar[] = [];
+  const jwtCheck = inspectFyersJwtToken(cleanToken, cleanId);
+  if (!jwtCheck.validFormat || jwtCheck.expired) {
+    opts?.onError?.(jwtCheck.reason ?? 'Fyers access token has expired.');
+    if (!explicitAuth) clearFyersSession();
+    return null;
+  }
 
-  for (const win of windows) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 6500);
-    try {
-      const qs = new URLSearchParams({
-        symbol: fyersSym,
-        resolution: win.resolution,
-        date_format: '1',
-        range_from: win.rangeFrom,
-        range_to: win.rangeTo,
-        cont_flag: '1',
-      });
-      const res = await fetch(`${FYERS_HISTORY_URL}?${qs.toString()}`, {
-        signal: controller.signal,
-        headers: {
-          Authorization: `${session.clientId}:${session.accessToken}`,
-          Accept: 'application/json',
-        },
-      });
-      if (res.status === 401 || res.status === 403) {
-        if (!explicitAuth) clearFyersSession();
-        return null;
+  const years = opts?.years ?? 2;
+  const auth: FyersAuthCreds = { clientId: cleanId, accessToken: cleanToken };
+  const primaryFyersSym = toFyersSymbol(symbol, series);
+  if (!primaryFyersSym) return null;
+
+  let res = await fetchFyersHistorySingleSeries(primaryFyersSym, interval, auth, years, opts?.onError);
+  if (res.authFailed) {
+    if (!explicitAuth) clearFyersSession();
+    return null;
+  }
+
+  // Fallback to BE series if EQ returned nothing for an equity symbol
+  if (res.bars.length < 20 && series === 'EQ' && primaryFyersSym.endsWith('-EQ')) {
+    const beSym = toFyersSymbol(symbol, 'BE');
+    if (beSym && beSym !== primaryFyersSym) {
+      const beRes = await fetchFyersHistorySingleSeries(beSym, interval, auth, years, opts?.onError);
+      if (beRes.bars.length >= 20) {
+        res = beRes;
       }
-      if (!res.ok) continue;
-
-      const json = (await res.json().catch(() => null)) as {
-        s?: string;
-        candles?: unknown[];
-      } | null;
-      if (json?.s === 'ok' && Array.isArray(json.candles)) {
-        allBars.push(...parseFyersHistoryCandles(json.candles, interval === '1wk' ? '1d' : interval));
-      }
-    } catch {
-      // Non-fatal; allow failover to Yahoo / Groww
-    } finally {
-      clearTimeout(timer);
     }
   }
 
-  if (allBars.length < 20) return null;
+  if (res.bars.length < 20) return null;
 
-  const dedup = new Map<number, OhlcBar>();
-  for (const bar of allBars) {
-    dedup.set(bar.timestamp, bar);
-  }
-  const sorted = Array.from(dedup.values()).sort((a, b) => a.timestamp - b.timestamp);
   if (interval === '1wk') {
-    const weekly = aggregateDailyToWeeklyBars(sorted);
-    return weekly.length >= 20 ? weekly : null;
+    const weekly = aggregateDailyToWeeklyBars(res.bars);
+    return weekly.length >= 15 ? weekly : null;
   }
-  return sorted;
+  return res.bars;
 }
 
 export async function fetchFyersQuotesBatch(
   symbols: string[],
   yahooLookup?: (symbol: string) => string,
-  explicitAuth?: FyersAuthCreds
+  explicitAuth?: FyersAuthCreds,
+  opts?: {
+    seriesLookup?: (symbol: string) => string | undefined;
+    onError?: (err: string) => void;
+  }
 ): Promise<LiveQuoteTick[]> {
-  const session = explicitAuth ?? getFyersSession();
-  if (!session || !session.clientId || !session.accessToken || symbols.length === 0) return [];
+  const rawSession = explicitAuth ?? getFyersSession();
+  if (!rawSession || !rawSession.clientId || !rawSession.accessToken || symbols.length === 0) return [];
+
+  const cleanId = rawSession.clientId.trim();
+  const cleanToken = normalizeFyersToken(cleanId, rawSession.accessToken);
+  if (!cleanId || !cleanToken) return [];
+
+  const jwtCheck = inspectFyersJwtToken(cleanToken, cleanId);
+  if (!jwtCheck.validFormat || jwtCheck.expired) {
+    opts?.onError?.(jwtCheck.reason ?? 'Fyers access token has expired.');
+    if (!explicitAuth) clearFyersSession();
+    return [];
+  }
 
   const uniqueFyers = Array.from(
-    new Set(symbols.map((s) => toFyersSymbol(s)).filter(Boolean))
-  ).slice(0, 50);
-
+    new Set(
+      symbols
+        .map((s) => toFyersSymbol(s, opts?.seriesLookup?.(s) ?? 'EQ'))
+        .filter(Boolean)
+    )
+  );
   if (uniqueFyers.length === 0) return [];
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
-  try {
-    const qs = new URLSearchParams({ symbols: uniqueFyers.join(',') });
-    const res = await fetch(`${FYERS_QUOTES_URL}?${qs.toString()}`, {
-      signal: controller.signal,
-      headers: {
-        Authorization: `${session.clientId}:${session.accessToken}`,
-        Accept: 'application/json',
-      },
-    });
-    if (res.status === 401 || res.status === 403) {
-      if (!explicitAuth) clearFyersSession();
-      return [];
-    }
-    if (!res.ok) return [];
-    const json = (await res.json().catch(() => null)) as {
-      s?: string;
-      d?: FyersRawQuoteItem[];
-    } | null;
-    return parseFyersQuotesResponse(json, yahooLookup);
-  } catch {
-    return [];
-  } finally {
-    clearTimeout(timer);
+  const chunks: string[][] = [];
+  for (let i = 0; i < uniqueFyers.length; i += MAX_FYERS_QUOTES_PER_CALL) {
+    chunks.push(uniqueFyers.slice(i, i + MAX_FYERS_QUOTES_PER_CALL));
   }
+
+  const authHeader = `${cleanId}:${cleanToken}`;
+  const chunkResults = await Promise.all(
+    chunks.map(async (chunk) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 4500);
+      try {
+        const qs = new URLSearchParams({ symbols: chunk.join(',') });
+        const res = await fetch(`${FYERS_QUOTES_URL}?${qs.toString()}`, {
+          signal: controller.signal,
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+          },
+        });
+        const json = (await res.json().catch(() => null)) as {
+          s?: string;
+          code?: number;
+          message?: string;
+          d?: FyersRawQuoteItem[];
+        } | null;
+
+        if (
+          res.status === 401 ||
+          res.status === 403 ||
+          (typeof json?.code === 'number' && FYERS_AUTH_ERROR_CODES.has(json.code))
+        ) {
+          opts?.onError?.(formatFyersErrorMessage(res.status, json));
+          return { ticks: [] as LiveQuoteTick[], authFailed: true };
+        }
+        if (!res.ok || json?.s === 'error') {
+          if (json?.message) opts?.onError?.(json.message);
+          return { ticks: [] as LiveQuoteTick[], authFailed: false };
+        }
+        return {
+          ticks: parseFyersQuotesResponse(json, yahooLookup),
+          authFailed: false,
+        };
+      } catch {
+        return { ticks: [] as LiveQuoteTick[], authFailed: false };
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+
+  const ticks: LiveQuoteTick[] = [];
+  let anyAuthFailed = false;
+  for (const res of chunkResults) {
+    if (res.authFailed) anyAuthFailed = true;
+    ticks.push(...res.ticks);
+  }
+  if (anyAuthFailed && ticks.length === 0 && !explicitAuth) {
+    clearFyersSession();
+  }
+  return ticks;
 }
 
 /**
@@ -286,8 +415,17 @@ export async function fetchGrowwEquityCandles(
   }
 
   let endpoint = '';
-  const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
-  if (interval === '15m') {
+  const isIntraday =
+    interval === '60m' ||
+    interval === '30m' ||
+    interval === '15m' ||
+    interval === '5m' ||
+    interval === '1m';
+  if (interval === '1m') {
+    endpoint = `https://groww.in/v1/api/charting_service/v2/chart/exchange/NSE/segment/CASH/${encodeURIComponent(upper)}/daily?intervalInMinutes=1&minimal=false`;
+  } else if (interval === '5m') {
+    endpoint = `https://groww.in/v1/api/charting_service/v2/chart/exchange/NSE/segment/CASH/${encodeURIComponent(upper)}/weekly?intervalInMinutes=5&minimal=false`;
+  } else if (interval === '15m') {
     endpoint = `https://groww.in/v1/api/charting_service/v2/chart/exchange/NSE/segment/CASH/${encodeURIComponent(upper)}/monthly?intervalInMinutes=15&minimal=false`;
   } else if (interval === '30m') {
     endpoint = `https://groww.in/v1/api/charting_service/v2/chart/exchange/NSE/segment/CASH/${encodeURIComponent(upper)}/monthly?intervalInMinutes=30&minimal=false`;
@@ -336,7 +474,7 @@ interface FyersSocketLike {
   isConnected?: () => boolean;
 }
 
-const MAX_FYERS_STANDARD_SYMBOLS = 95;
+const MAX_FYERS_STANDARD_SYMBOLS = 180;
 
 export class FyersRealtimeStreamManager {
   private socket: FyersSocketLike | null = null;
@@ -344,18 +482,28 @@ export class FyersRealtimeStreamManager {
   private activeTokenKey = '';
   private subscribedSymbols = new Set<string>();
   private lastTickAt: number | null = null;
+  private lastError: string | null = null;
   private onTick: (tick: LiveQuoteTick) => void;
   private getExisting: (symbol: string) => LiveQuoteTick | undefined;
   private yahooLookup: (symbol: string) => string;
+  private seriesLookup?: (symbol: string) => string | undefined;
+  private onError?: (errorMsg: string) => void;
+  private onConnect?: () => void;
 
   constructor(opts: {
     onTick: (tick: LiveQuoteTick) => void;
     getExisting: (symbol: string) => LiveQuoteTick | undefined;
     yahooLookup: (symbol: string) => string;
+    seriesLookup?: (symbol: string) => string | undefined;
+    onError?: (errorMsg: string) => void;
+    onConnect?: () => void;
   }) {
     this.onTick = opts.onTick;
     this.getExisting = opts.getExisting;
     this.yahooLookup = opts.yahooLookup;
+    this.seriesLookup = opts.seriesLookup;
+    this.onError = opts.onError;
+    this.onConnect = opts.onConnect;
   }
 
   public isConnected(): boolean {
@@ -366,18 +514,41 @@ export class FyersRealtimeStreamManager {
     return this.lastTickAt;
   }
 
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
   public getSubscribedCount(): number {
     return this.subscribedSymbols.size;
   }
 
   public ensureConnected(initialSymbols: string[], explicitAuth?: FyersAuthCreds | null): void {
-    const session = explicitAuth ?? getFyersSession();
-    if (!session || !session.clientId || !session.accessToken) {
+    const rawSession = explicitAuth ?? getFyersSession();
+    if (!rawSession || !rawSession.clientId || !rawSession.accessToken) {
       this.disconnect();
       return;
     }
 
-    const tokenKey = `${session.clientId}:${session.accessToken}`;
+    const cleanId = rawSession.clientId.trim();
+    const cleanToken = normalizeFyersToken(cleanId, rawSession.accessToken);
+    if (!cleanId || !cleanToken) {
+      this.disconnect();
+      return;
+    }
+
+    const jwtCheck = inspectFyersJwtToken(cleanToken, cleanId);
+    if (!jwtCheck.validFormat || jwtCheck.expired || !jwtCheck.hasHsmKey) {
+      this.lastError = jwtCheck.reason ?? 'Fyers token does not support live WebSocket streaming.';
+      if (this.lastError) this.onError?.(this.lastError);
+      if (jwtCheck.expired || !jwtCheck.validFormat) {
+        this.disconnect();
+        return;
+      }
+      // Valid non-expired token without hsm_key: skip DataSocket, let REST quote batching serve live prices
+      return;
+    }
+
+    const tokenKey = `${cleanId}:${cleanToken}`;
     if (this.socket && this.activeTokenKey === tokenKey) {
       this.subscribeSymbols(initialSymbols);
       return;
@@ -385,21 +556,46 @@ export class FyersRealtimeStreamManager {
 
     this.disconnect();
     this.activeTokenKey = tokenKey;
+    this.lastError = null;
 
     const initialList = Array.from(
-      new Set(initialSymbols.map((s) => toFyersSymbol(s)).filter(Boolean))
+      new Set(
+        initialSymbols
+          .map((s) => toFyersSymbol(s, this.seriesLookup?.(s) ?? 'EQ'))
+          .filter(Boolean)
+      )
     ).slice(0, MAX_FYERS_STANDARD_SYMBOLS);
 
     try {
       const SocketClass = FyersDataSocketCtor as unknown as {
         new (accessToken: string, logPath?: string, loggingFlag?: boolean): FyersSocketLike;
-        getInstance?: (accessToken: string, logPath?: string, loggingFlag?: boolean) => FyersSocketLike;
+        instance?: unknown;
       };
+      // CRITICAL: fyers-api-v3 HSM DataSocket stores a module-level singleton `DataSocket.instance`
+      // that throws if `new` is called again after token update, reconnect, or user change.
+      SocketClass.instance = undefined;
+
       const instance = new SocketClass(tokenKey, '', false);
       this.socket = instance;
 
+      const processMsg = (raw: unknown) => {
+        if (!raw || typeof raw !== 'object') return;
+        const payload = raw as FyersSocketTickPayload;
+        if (typeof payload.symbol !== 'string') return;
+        const internalSym = fromFyersSymbol(payload.symbol) || payload.symbol;
+        const existing = this.getExisting(internalSym);
+        const tick = parseFyersDataSocketTick(payload, existing, this.yahooLookup);
+        if (tick) {
+          this.lastTickAt = tick.timestampMs;
+          this.lastError = null;
+          this.onTick(tick);
+        }
+      };
+
       instance.on('connect', () => {
         this.connected = true;
+        this.lastError = null;
+        this.onConnect?.();
         if (initialList.length > 0) {
           for (const sym of initialList) this.subscribedSymbols.add(sym);
           try {
@@ -411,19 +607,23 @@ export class FyersRealtimeStreamManager {
       });
 
       instance.on('message', (msg: unknown) => {
-        if (!msg || typeof msg !== 'object') return;
-        const payload = msg as FyersSocketTickPayload;
-        if (typeof payload.symbol !== 'string') return;
-        const existing = this.getExisting(payload.symbol);
-        const tick = parseFyersDataSocketTick(payload, existing, this.yahooLookup);
-        if (tick) {
-          this.lastTickAt = tick.timestampMs;
-          this.onTick(tick);
+        if (Array.isArray(msg)) {
+          for (const item of msg) processMsg(item);
+        } else {
+          processMsg(msg);
         }
       });
 
-      instance.on('error', () => {
+      instance.on('error', (err: unknown) => {
         this.connected = false;
+        const msg =
+          typeof err === 'string'
+            ? err
+            : err && typeof err === 'object' && 'message' in err
+              ? String((err as { message?: unknown }).message ?? 'Fyers socket error')
+              : 'Fyers WebSocket connection error.';
+        this.lastError = msg;
+        this.onError?.(msg);
       });
 
       instance.on('close', () => {
@@ -434,10 +634,13 @@ export class FyersRealtimeStreamManager {
         instance.autoreconnect(5);
       }
       instance.connect();
-    } catch {
+    } catch (err) {
       this.socket = null;
       this.connected = false;
       this.activeTokenKey = '';
+      const msg = err instanceof Error ? err.message : 'Unable to initialize Fyers DataSocket.';
+      this.lastError = msg;
+      this.onError?.(msg);
     }
   }
 
@@ -445,11 +648,48 @@ export class FyersRealtimeStreamManager {
     if (!this.socket || !this.connected) return;
     const toAdd: string[] = [];
     for (const raw of symbols) {
-      const fSym = toFyersSymbol(raw);
+      const fSym = toFyersSymbol(raw, this.seriesLookup?.(raw) ?? 'EQ');
       if (!fSym || this.subscribedSymbols.has(fSym)) continue;
       if (this.subscribedSymbols.size + toAdd.length >= MAX_FYERS_STANDARD_SYMBOLS) break;
       toAdd.push(fSym);
     }
+    if (toAdd.length === 0) return;
+    for (const sym of toAdd) this.subscribedSymbols.add(sym);
+    try {
+      this.socket.subscribe(toAdd);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  public syncWatchedSymbols(coreSymbols: string[], watchedSymbols: string[]): void {
+    if (!this.socket || !this.connected) return;
+    const desiredSet = new Set<string>();
+    const orderedDesired: string[] = [];
+    for (const raw of [...coreSymbols, ...watchedSymbols]) {
+      const fSym = toFyersSymbol(raw, this.seriesLookup?.(raw) ?? 'EQ');
+      if (!fSym || desiredSet.has(fSym)) continue;
+      desiredSet.add(fSym);
+      orderedDesired.push(fSym);
+      if (orderedDesired.length >= MAX_FYERS_STANDARD_SYMBOLS) break;
+    }
+
+    const toRemove: string[] = [];
+    for (const existing of this.subscribedSymbols) {
+      if (!desiredSet.has(existing)) {
+        toRemove.push(existing);
+      }
+    }
+    if (toRemove.length > 0 && typeof this.socket.unsubscribe === 'function') {
+      try {
+        this.socket.unsubscribe(toRemove);
+      } catch {
+        // Non-fatal
+      }
+      for (const s of toRemove) this.subscribedSymbols.delete(s);
+    }
+
+    const toAdd = orderedDesired.filter((s) => !this.subscribedSymbols.has(s));
     if (toAdd.length === 0) return;
     for (const sym of toAdd) this.subscribedSymbols.add(sym);
     try {
@@ -470,6 +710,11 @@ export class FyersRealtimeStreamManager {
         // Ignore socket close error
       }
       this.socket = null;
+    }
+    try {
+      (FyersDataSocketCtor as unknown as { instance?: unknown }).instance = undefined;
+    } catch {
+      // Ignore singleton reset failure
     }
   }
 }

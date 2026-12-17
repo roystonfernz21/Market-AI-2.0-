@@ -1,6 +1,6 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2, Plus, Search } from 'lucide-react';
-import { LiveQuoteTick } from '../engine/liveStream';
+import { LiveQuoteTick, formatIstTimeMs } from '../engine/liveStream';
 import {
   NseFullUniversePayload,
   NseUniverseSecurity,
@@ -40,6 +40,33 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
   const [filterMode, setFilterMode] = useState<FilterMode>('TOP_RANKED');
   const [sectorFilter, setSectorFilter] = useState<'ALL' | SectorName>('ALL');
   const [highRankOnly, setHighRankOnly] = useState(false);
+  const prevLtpRef = useRef<Record<string, number>>({});
+  const [rowFlash, setRowFlash] = useState<Record<string, 'up' | 'down'>>({});
+
+  useEffect(() => {
+    if (!liveQuotes) return;
+    const updates: Record<string, 'up' | 'down'> = {};
+    for (const [sym, tick] of Object.entries(liveQuotes)) {
+      if (!tick || tick.price <= 0) continue;
+      const prev = prevLtpRef.current[sym];
+      if (prev !== undefined && prev !== tick.price) {
+        updates[sym] = tick.price > prev ? 'up' : 'down';
+      }
+      prevLtpRef.current[sym] = tick.price;
+    }
+    if (Object.keys(updates).length === 0) return;
+    setRowFlash((prev) => ({ ...prev, ...updates }));
+    const timer = window.setTimeout(() => {
+      setRowFlash((prev) => {
+        const next = { ...prev };
+        for (const sym of Object.keys(updates)) {
+          delete next[sym];
+        }
+        return next;
+      });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [liveQuotes]);
 
   const sectors = useMemo(() => {
     const uniq = Array.from(new Set(signals.map((s) => s.sector)));
@@ -367,9 +394,18 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
                         const live = liveQuotes?.[s.symbol];
                         const displayLtp = live?.price ?? s.ltp;
                         const displayPct = live?.changePct ?? s.changePct;
+                        const flash = rowFlash[s.symbol];
                         return (
                           <>
-                            <div className="text-white">
+                            <div
+                              className={
+                                flash === 'up'
+                                  ? 'text-[#22C55E] font-semibold'
+                                  : flash === 'down'
+                                    ? 'text-[#EF4444] font-semibold'
+                                    : 'text-white'
+                              }
+                            >
                               {displayLtp.toLocaleString('en-IN', { minimumFractionDigits: 2 })}
                             </div>
                             <div
@@ -379,6 +415,7 @@ export const SignalsTableView: React.FC<SignalsTableViewProps> = ({
                             >
                               {displayPct >= 0 ? '+' : ''}
                               {displayPct.toFixed(2)}%
+                              {live?.timestampMs ? ` · ${formatIstTimeMs(live.timestampMs)}` : ''}
                             </div>
                           </>
                         );

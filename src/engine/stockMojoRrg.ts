@@ -1,6 +1,6 @@
 import { round2 } from './indicators';
 import { aggregateDailyToWeekly } from './tradingAiModules';
-import { OhlcBar, RotationQuadrant } from './types';
+import { MarketDataSource, OhlcBar, RotationQuadrant } from './types';
 import { TrajectoryDirection } from './alphaScanner/types';
 
 export type RrgTimeframe = 'DAILY' | 'WEEKLY';
@@ -132,7 +132,7 @@ export interface RrgSectorTrajectoryRow {
 }
 
 export interface RrgSectorsApiPayload {
-  source: 'NSE_YAHOO_LIVE' | 'CACHED_FALLBACK';
+  source: MarketDataSource;
   asOf: string;
   lastTradeDate: string;
   series: Record<string, OhlcBar[]>;

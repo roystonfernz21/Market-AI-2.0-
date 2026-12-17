@@ -104,6 +104,97 @@ export function fromFyersSymbol(fyersSymbol: string): string {
   return body.replace(/-(EQ|BE|BZ|SM|ST|INDEX|A|B)$/i, '');
 }
 
+export function normalizeFyersToken(clientId: string, rawToken: string): string {
+  let clean = (rawToken ?? '').trim();
+  if (!clean) return '';
+  if (/^bearer\s+/i.test(clean)) {
+    clean = clean.replace(/^bearer\s+/i, '').trim();
+  }
+  const cleanId = (clientId ?? '').trim();
+  if (cleanId && clean.toUpperCase().startsWith(`${cleanId.toUpperCase()}:`)) {
+    clean = clean.slice(cleanId.length + 1).trim();
+  } else {
+    const colonJwtIdx = clean.indexOf(':eyJ');
+    if (colonJwtIdx > 0 && colonJwtIdx <= 40) {
+      clean = clean.slice(colonJwtIdx + 1).trim();
+    }
+  }
+  return clean;
+}
+
+export interface FyersJwtInspection {
+  validFormat: boolean;
+  expired: boolean;
+  hasHsmKey: boolean;
+  expMs?: number;
+  reason?: string;
+}
+
+function decodeBase64UrlJson(segment: string): Record<string, unknown> | null {
+  try {
+    const normalized = segment.replace(/-/g, '+').replace(/_/g, '/');
+    const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+    const jsonStr =
+      typeof Buffer !== 'undefined'
+        ? Buffer.from(`${normalized}${pad}`, 'base64').toString('utf8')
+        : atob(`${normalized}${pad}`);
+    const parsed = JSON.parse(jsonStr);
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function inspectFyersJwtToken(
+  rawToken: string,
+  clientId = '',
+  nowMs = Date.now()
+): FyersJwtInspection {
+  const token = normalizeFyersToken(clientId, rawToken);
+  if (!token) {
+    return { validFormat: false, expired: false, hasHsmKey: false, reason: 'Fyers access token is missing.' };
+  }
+  const parts = token.split('.');
+  if (parts.length !== 3) {
+    return {
+      validFormat: false,
+      expired: false,
+      hasHsmKey: false,
+      reason: 'Fyers access token format is invalid. Paste only the JWT token or reconnect via Login with Fyers.',
+    };
+  }
+  const payload = decodeBase64UrlJson(parts[1]);
+  if (!payload) {
+    return {
+      validFormat: false,
+      expired: false,
+      hasHsmKey: false,
+      reason: 'Unable to decode Fyers JWT token payload.',
+    };
+  }
+  const expSec = typeof payload.exp === 'number' ? payload.exp : Number(payload.exp);
+  const expMs = Number.isFinite(expSec) && expSec > 0 ? expSec * 1000 : undefined;
+  const expired = expMs !== undefined ? nowMs >= expMs : false;
+  const hasHsmKey = typeof payload.hsm_key === 'string' && payload.hsm_key.trim().length > 0;
+
+  if (expired) {
+    return {
+      validFormat: true,
+      expired: true,
+      hasHsmKey,
+      expMs,
+      reason: 'Your Fyers daily access token has expired. Click Login / Refresh Fyers to get today’s live token.',
+    };
+  }
+  return {
+    validFormat: true,
+    expired: false,
+    hasHsmKey,
+    expMs,
+    reason: hasHsmKey ? undefined : 'Fyers token does not contain a WebSocket hsm_key; falling back to Fyers REST live polling.',
+  };
+}
+
 export function buildFyersAuthorizeUrl(params: {
   clientId: string;
   redirectUri: string;
@@ -130,14 +221,31 @@ export interface FyersHistoryWindow {
  */
 export function buildFyersHistoryWindows(
   interval: string,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  lookbackYears = 2
 ): FyersHistoryWindow[] {
   const toIsoDate = (ms: number) => new Date(ms + 5.5 * 3600_000).toISOString().slice(0, 10);
   const DAY_MS = 86_400_000;
 
-  if (interval === '15m' || interval === '30m' || interval === '60m') {
-    const resolution = interval === '15m' ? '15' : interval === '30m' ? '30' : '60';
-    const lookbackDays = interval === '60m' ? 95 : 55;
+  if (
+    interval === '1m' ||
+    interval === '5m' ||
+    interval === '15m' ||
+    interval === '30m' ||
+    interval === '60m'
+  ) {
+    const resolution =
+      interval === '1m'
+        ? '1'
+        : interval === '5m'
+          ? '5'
+          : interval === '15m'
+            ? '15'
+            : interval === '30m'
+              ? '30'
+              : '60';
+    const lookbackDays =
+      interval === '60m' ? 95 : interval === '1m' ? 6 : interval === '5m' ? 20 : 55;
     return [
       {
         resolution,
@@ -147,22 +255,20 @@ export function buildFyersHistoryWindows(
     ];
   }
 
-  // Daily ('1d') or Weekly ('1wk' resampled from daily): request ~2 years in two 360-day chunks
+  // Daily ('1d') or Weekly ('1wk' resampled from daily): request N years in 360-day chunks (oldest -> newest)
   const chunkDays = 360;
-  const splitMs = nowMs - chunkDays * DAY_MS;
-  const startMs = nowMs - chunkDays * 2 * DAY_MS;
-  return [
-    {
+  const numChunks = Math.max(1, Math.min(5, Math.round(lookbackYears)));
+  const windows: FyersHistoryWindow[] = [];
+  for (let i = numChunks; i >= 1; i--) {
+    const fromMs = nowMs - i * chunkDays * DAY_MS;
+    const toMs = i === 1 ? nowMs : nowMs - (i - 1) * chunkDays * DAY_MS - DAY_MS;
+    windows.push({
       resolution: 'D',
-      rangeFrom: toIsoDate(startMs),
-      rangeTo: toIsoDate(splitMs - DAY_MS),
-    },
-    {
-      resolution: 'D',
-      rangeFrom: toIsoDate(splitMs),
-      rangeTo: toIsoDate(nowMs),
-    },
-  ];
+      rangeFrom: toIsoDate(fromMs),
+      rangeTo: toIsoDate(toMs),
+    });
+  }
+  return windows;
 }
 
 /**
@@ -173,7 +279,12 @@ export function parseFyersHistoryCandles(
   interval: string
 ): OhlcBar[] {
   if (!Array.isArray(rawCandles) || rawCandles.length === 0) return [];
-  const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
+  const isIntraday =
+    interval === '60m' ||
+    interval === '30m' ||
+    interval === '15m' ||
+    interval === '5m' ||
+    interval === '1m';
   const seen = new Map<number, OhlcBar>();
 
   for (const row of rawCandles) {

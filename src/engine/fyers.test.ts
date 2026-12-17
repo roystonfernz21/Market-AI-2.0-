@@ -5,6 +5,8 @@ import {
   buildFyersAuthorizeUrl,
   buildFyersHistoryWindows,
   fromFyersSymbol,
+  inspectFyersJwtToken,
+  normalizeFyersToken,
   parseFyersDataSocketTick,
   parseFyersHistoryCandles,
   parseFyersQuotesResponse,
@@ -115,3 +117,57 @@ test('parseFyersQuotesResponse and parseFyersDataSocketTick emit valid LiveQuote
   assert.equal(wsTick.change, -24.05);
   assert.equal(wsTick.source, 'FYERS_WS_1S');
 });
+
+function buildTestJwt(payload: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  return `${header}.${body}.sig`;
+}
+
+test('normalizeFyersToken strips Bearer and APPID prefixes cleanly', () => {
+  const rawJwt = buildTestJwt({ exp: 1999999999, hsm_key: 'hsm1' });
+  assert.equal(normalizeFyersToken('AB1234-100', rawJwt), rawJwt);
+  assert.equal(normalizeFyersToken('AB1234-100', `Bearer ${rawJwt}`), rawJwt);
+  assert.equal(normalizeFyersToken('AB1234-100', `AB1234-100:${rawJwt}`), rawJwt);
+  assert.equal(normalizeFyersToken('', `OTHERAPP-100:${rawJwt}`), rawJwt);
+});
+
+test('inspectFyersJwtToken flags valid, missing hsm_key, expired, and malformed tokens', () => {
+  const nowMs = 1_750_000_000_000;
+  const futureExp = Math.floor(nowMs / 1000) + 3600;
+  const pastExp = Math.floor(nowMs / 1000) - 600;
+
+  const fullJwt = buildTestJwt({ exp: futureExp, hsm_key: 'hsm-secret' });
+  const resValid = inspectFyersJwtToken(`AB12-100:${fullJwt}`, 'AB12-100', nowMs);
+  assert.equal(resValid.validFormat, true);
+  assert.equal(resValid.expired, false);
+  assert.equal(resValid.hasHsmKey, true);
+
+  const noHsmJwt = buildTestJwt({ exp: futureExp });
+  const resNoHsm = inspectFyersJwtToken(noHsmJwt, 'AB12-100', nowMs);
+  assert.equal(resNoHsm.validFormat, true);
+  assert.equal(resNoHsm.expired, false);
+  assert.equal(resNoHsm.hasHsmKey, false);
+
+  const expiredJwt = buildTestJwt({ exp: pastExp, hsm_key: 'hsm-secret' });
+  const resExpired = inspectFyersJwtToken(expiredJwt, 'AB12-100', nowMs);
+  assert.equal(resExpired.validFormat, true);
+  assert.equal(resExpired.expired, true);
+
+  const resMalformed = inspectFyersJwtToken('not-a-jwt-token', 'AB12-100', nowMs);
+  assert.equal(resMalformed.validFormat, false);
+});
+
+test('buildFyersHistoryWindows chunks multi-year lookbacks into chronological 360-day ranges', () => {
+  const fixedNow = Date.UTC(2026, 11, 11, 6, 30, 0);
+  const windows3Y = buildFyersHistoryWindows('1d', fixedNow, 3);
+  assert.equal(windows3Y.length, 3);
+  assert.ok(windows3Y[0].rangeTo < windows3Y[1].rangeFrom);
+  assert.ok(windows3Y[1].rangeTo < windows3Y[2].rangeFrom);
+
+  const windows5Y = buildFyersHistoryWindows('1wk', fixedNow, 5);
+  assert.equal(windows5Y.length, 5);
+  assert.equal(windows5Y[0].resolution, 'D');
+  assert.equal(windows5Y[4].resolution, 'D');
+});
+

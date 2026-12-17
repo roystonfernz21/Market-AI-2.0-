@@ -43,6 +43,7 @@ interface BacktestLabViewProps {
   liveQuotes?: Record<string, LiveQuoteTick>;
   loadingSymbol?: string | null;
   onLoadNseSecurity?: (sec: NseUniverseSecurity) => Promise<void> | void;
+  brokerSyncVersion?: number;
   onLogBacktest: (symbol: string, returnPct: number, trades: number, sharpe: number) => void;
 }
 
@@ -52,6 +53,8 @@ const INTERVAL_MAP: Record<TimeframeKey, string> = {
   '1H': '60m',
   '30M': '30m',
   '15M': '15m',
+  '5M': '5m',
+  '1M': '1m',
 };
 
 export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
@@ -72,6 +75,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
   liveQuotes,
   loadingSymbol = null,
   onLoadNseSecurity,
+  brokerSyncVersion = 0,
   onLogBacktest,
 }) => {
   const [labMode, setLabMode] = useState<BacktestLabMode>(initialLabMode);
@@ -201,7 +205,8 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
     let active = true;
     setHourlyCandles(null);
 
-    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=60m`),
+    const refreshParam = brokerSyncVersion > 0 ? '&refresh=1' : '';
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=60m${refreshParam}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('1H fetch failed'))))
@@ -218,7 +223,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
       active = false;
       controller.abort();
     };
-  }, [activeSignal?.symbol]);
+  }, [activeSignal?.symbol, brokerSyncVersion]);
 
   // Fetch timeframe candles when switching away from 1D
   useEffect(() => {
@@ -239,7 +244,8 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
     let active = true;
     setLoadingTf(true);
 
-    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=${INTERVAL_MAP[timeframe]}`),
+    const refreshParam = brokerSyncVersion > 0 ? '&refresh=1' : '';
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(activeSignal.symbol)}&interval=${INTERVAL_MAP[timeframe]}${refreshParam}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Candle fetch failed'))))
@@ -259,7 +265,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
       active = false;
       controller.abort();
     };
-  }, [activeSignal?.symbol, timeframe, hourlyCandles]);
+  }, [activeSignal?.symbol, timeframe, hourlyCandles, brokerSyncVersion]);
 
   const activeCandles = useMemo(() => {
     if (timeframe !== '1D' && tfCandles && tfCandles.length >= 25) {
@@ -562,6 +568,7 @@ export const BacktestLabView: React.FC<BacktestLabViewProps> = ({
           liveQuotes={liveQuotes}
           loadingSymbol={loadingSymbol}
           onLoadNseSecurity={onLoadNseSecurity}
+          brokerSyncVersion={brokerSyncVersion}
           onLogBacktest={onLogBacktest}
         />
       ) : (

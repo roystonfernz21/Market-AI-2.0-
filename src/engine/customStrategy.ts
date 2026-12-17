@@ -81,39 +81,85 @@ export interface CustomStrategyRuleSet {
   alphaConfig?: import('./alphaScanner/types').AlphaScannerConfig;
 }
 
-export type ChartDrawingTool = 'CURSOR' | 'TRENDLINE' | 'HLINE' | 'FREEHAND' | 'TEXT';
+export type ChartDrawingTool =
+  | 'CURSOR'
+  | 'TRENDLINE'
+  | 'HLINE'
+  | 'VLINE'
+  | 'RECTANGLE'
+  | 'FIB'
+  | 'LONG_POSITION'
+  | 'SHORT_POSITION'
+  | 'FREEHAND'
+  | 'TEXT';
+
+export type ChartDrawingStyleProps = {
+  color: string;
+  lineStyle?: 'solid' | 'dashed';
+  lineWidth?: number;
+  locked?: boolean;
+};
 
 export type ChartDrawing =
-  | {
+  | ({
       id: string;
       type: 'TRENDLINE';
       x1Time: string;
       y1Price: number;
       x2Time: string;
       y2Price: number;
-      color: string;
-    }
-  | {
+      label?: string;
+    } & ChartDrawingStyleProps)
+  | ({
       id: string;
       type: 'HLINE';
       yPrice: number;
       label?: string;
-      color: string;
-    }
-  | {
+    } & ChartDrawingStyleProps)
+  | ({
+      id: string;
+      type: 'VLINE';
+      xTime: string;
+      label?: string;
+    } & ChartDrawingStyleProps)
+  | ({
+      id: string;
+      type: 'RECTANGLE';
+      x1Time: string;
+      y1Price: number;
+      x2Time: string;
+      y2Price: number;
+      label?: string;
+    } & ChartDrawingStyleProps)
+  | ({
+      id: string;
+      type: 'FIB';
+      x1Time: string;
+      y1Price: number;
+      x2Time: string;
+      y2Price: number;
+    } & ChartDrawingStyleProps)
+  | ({
+      id: string;
+      type: 'LONG_POSITION' | 'SHORT_POSITION';
+      x1Time: string;
+      x2Time: string;
+      entryPrice: number;
+      stopPrice: number;
+      targetPrice: number;
+    } & ChartDrawingStyleProps)
+  | ({
       id: string;
       type: 'TEXT';
       xTime: string;
       yPrice: number;
       text: string;
-      color: string;
-    }
-  | {
-      id: string;
+    } & ChartDrawingStyleProps)
+  | ({
+      id: 'string' extends never ? never : string;
       type: 'FREEHAND';
       points: Array<{ time: string; price: number }>;
-      color: string;
-    };
+    } & ChartDrawingStyleProps);
 
 export interface MarketSearchResult {
   id: string;

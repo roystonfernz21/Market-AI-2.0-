@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeFyersToken } from '../src/engine/fyers';
 
 export type SupportedBrokerId = 'FYERS' | 'UPSTOX' | 'ANGEL_ONE' | 'DHAN';
 
@@ -256,18 +257,22 @@ export class EncryptedUserBrokerVault {
           ? existing?.secretKey
           : undefined;
 
+    const rawToken =
+      typeof input.accessToken === 'string' && input.accessToken.trim().length > 0
+        ? input.broker === 'FYERS'
+          ? normalizeFyersToken(input.clientId, input.accessToken)
+          : input.accessToken.replace(/^bearer\s+/i, '').trim()
+        : undefined;
+
     const nextToken = input.clearAccessToken
       ? undefined
-      : typeof input.accessToken === 'string' && input.accessToken.trim().length > 0
-        ? input.accessToken.trim()
+      : rawToken
+        ? rawToken
         : sameBroker
           ? existing?.accessToken
           : undefined;
 
-    const tokenChanged =
-      typeof input.accessToken === 'string' &&
-      input.accessToken.trim().length > 0 &&
-      input.accessToken.trim() !== existing?.accessToken;
+    const tokenChanged = Boolean(rawToken && rawToken !== existing?.accessToken);
 
     const nextRecord: UserBrokerRecord = {
       userId: key,
@@ -352,8 +357,17 @@ export class EncryptedUserBrokerVault {
   }
 }
 
+export interface BrokerRuntimeStatus {
+  lastError?: string;
+  lastErrorAt?: number;
+  lastLiveAt?: number;
+  lastFeedSource?: string;
+  liveSymbolsCount?: number;
+}
+
 const globalVaultStore = globalThis as typeof globalThis & {
   __marketAiUserBrokerVault?: EncryptedUserBrokerVault;
+  __marketAiBrokerRuntimeStatus?: Map<string, BrokerRuntimeStatus>;
 };
 
 export function getUserBrokerVault(): EncryptedUserBrokerVault {
@@ -361,4 +375,40 @@ export function getUserBrokerVault(): EncryptedUserBrokerVault {
     globalVaultStore.__marketAiUserBrokerVault = new EncryptedUserBrokerVault();
   }
   return globalVaultStore.__marketAiUserBrokerVault;
+}
+
+function getRuntimeStatusMap(): Map<string, BrokerRuntimeStatus> {
+  if (!globalVaultStore.__marketAiBrokerRuntimeStatus) {
+    globalVaultStore.__marketAiBrokerRuntimeStatus = new Map<string, BrokerRuntimeStatus>();
+  }
+  return globalVaultStore.__marketAiBrokerRuntimeStatus;
+}
+
+export function setBrokerRuntimeStatus(userId: string, patch: Partial<BrokerRuntimeStatus>): void {
+  const key = normalizeBrokerUserId(userId);
+  if (!key) return;
+  const map = getRuntimeStatusMap();
+  const prev = map.get(key) ?? {};
+  map.set(key, { ...prev, ...patch });
+}
+
+export function clearBrokerRuntimeError(userId: string): void {
+  const key = normalizeBrokerUserId(userId);
+  if (!key) return;
+  const map = getRuntimeStatusMap();
+  const prev = map.get(key);
+  if (!prev) return;
+  map.set(key, { ...prev, lastError: undefined, lastErrorAt: undefined });
+}
+
+export function resetBrokerRuntimeStatus(userId: string): void {
+  const key = normalizeBrokerUserId(userId);
+  if (!key) return;
+  getRuntimeStatusMap().delete(key);
+}
+
+export function getBrokerRuntimeStatus(userId: string): BrokerRuntimeStatus {
+  const key = normalizeBrokerUserId(userId);
+  if (!key) return {};
+  return { ...(getRuntimeStatusMap().get(key) ?? {}) };
 }

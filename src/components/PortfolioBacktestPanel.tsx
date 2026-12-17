@@ -9,7 +9,7 @@ import {
   PortfolioTrade,
   runMultiYearPortfolioBacktest,
 } from '../engine/portfolioBacktest';
-import { OhlcBar, OptionExecutionMode, TradeMode } from '../engine/types';
+import { MarketDataSource, OhlcBar, OptionExecutionMode, TradeMode, isLiveMarketSource } from '../engine/types';
 import { NseSymbolPicker } from './NseSymbolPicker';
 import { PortfolioTradeInspectorModal } from './PortfolioTradeInspectorModal';
 
@@ -38,14 +38,33 @@ interface PortfolioBacktestPanelProps {
   liveQuotes?: Record<string, LiveQuoteTick>;
   loadingSymbol?: string | null;
   onLoadNseSecurity?: (sec: NseUniverseSecurity) => Promise<void> | void;
+  brokerSyncVersion?: number;
   onLogBacktest: (label: string, returnPct: number, trades: number, sharpe: number) => void;
 }
 
 interface PortfolioHistoryResponse {
-  source: 'NSE_YAHOO_LIVE' | 'CACHED_FALLBACK';
+  source: MarketDataSource;
   years: number;
   instruments: Record<string, OhlcBar[]>;
   sectorBenchmarks: Record<string, OhlcBar[]>;
+}
+
+function formatPortfolioFeedLabel(source?: MarketDataSource): { short: string; full: string } {
+  switch (source) {
+    case 'NSE_FYERS_LIVE':
+      return { short: 'Fyers Live', full: 'Fyers API v3 Live' };
+    case 'NSE_UPSTOX_LIVE':
+      return { short: 'Upstox Live', full: 'Upstox API Live' };
+    case 'NSE_ANGEL_LIVE':
+      return { short: 'Angel Live', full: 'Angel One SmartAPI Live' };
+    case 'NSE_DHAN_LIVE':
+      return { short: 'Dhan Live', full: 'DhanHQ Live' };
+    case 'NSE_YAHOO_LIVE':
+    case 'NSE_GROWW_LIVE':
+      return { short: 'NSE Live', full: 'NSE Live History' };
+    default:
+      return { short: 'Fallback', full: 'NSE Cached History' };
+  }
 }
 
 function getDateRangeFromBars(bars: OhlcBar[] | undefined): { min: string; max: string } {
@@ -84,6 +103,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
   liveQuotes,
   loadingSymbol = null,
   onLoadNseSecurity,
+  brokerSyncVersion = 0,
   onLogBacktest,
 }) => {
   const [years, setYears] = useState<1 | 2 | 3 | 5>(3);
@@ -146,7 +166,10 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
     let active = true;
     setLoadingHistory(true);
 
-    apiFetch(apiUrl(`/api/market/portfolio-history?years=${years}`), { signal: controller.signal })
+    const refreshParam = brokerSyncVersion > 0 ? '&refresh=1' : '';
+    apiFetch(apiUrl(`/api/market/portfolio-history?years=${years}${refreshParam}`), {
+      signal: controller.signal,
+    })
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Portfolio fetch failed'))))
       .then((data: PortfolioHistoryResponse) => {
         if (!active) return;
@@ -166,7 +189,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
       active = false;
       controller.abort();
     };
-  }, [years]);
+  }, [years, brokerSyncVersion]);
 
   // Merge multi-year core portfolio history with ALL dynamically loaded NSE stocks in the workspace
   const activeInstruments = useMemo(() => {
@@ -638,7 +661,7 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
             <div className="h-9 px-2.5 bg-[#0B111A] border border-[#1E293B] rounded-md flex items-center justify-between text-[11px] font-mono text-[#94A3B8]">
               <span>Data</span>
               <span className="text-[#CBD5E1]">
-                {loadingHistory ? 'Loading...' : historyData?.source === 'NSE_YAHOO_LIVE' ? 'NSE Live' : 'Fallback'}
+                {loadingHistory ? 'Loading...' : formatPortfolioFeedLabel(historyData?.source).short}
               </span>
             </div>
           </div>
@@ -651,8 +674,8 @@ export const PortfolioBacktestPanel: React.FC<PortfolioBacktestPanelProps> = ({
           <span>
             {loadingHistory
               ? `Loading ${years}Y live NSE daily history...`
-              : historyData?.source === 'NSE_YAHOO_LIVE'
-                ? `Live ${years}Y NSE Yahoo History`
+              : isLiveMarketSource(historyData?.source)
+                ? `Live ${years}Y ${formatPortfolioFeedLabel(historyData?.source).full}`
                 : `${years}Y NSE History`}
           </span>
         </div>

@@ -1,5 +1,6 @@
+import { LiveQuoteTick } from './liveStream';
 import { NSE_FO_UNIVERSE } from './nseUniverse';
-import { SectorName } from './types';
+import { MarketDataSource, OhlcBar, SectorName } from './types';
 
 export type NseSecurityType = 'EQ' | 'ETF' | 'SME' | 'BE' | 'INDEX' | 'OTHER';
 
@@ -33,6 +34,9 @@ export interface NseUniverseSecurity {
 
 export interface NseFullUniversePayload {
   source: 'NSE_ARCHIVES_LIVE' | 'CORE_FALLBACK';
+  activeBroker?: string;
+  liveFeedSource?: MarketDataSource;
+  liveQuoteCount?: number;
   fetchedAt: string;
   bhavcopyDate: string | null;
   totalCount: number;
@@ -609,3 +613,128 @@ export function filterAndSortNseUniverse(
     return (va - vb) * dir;
   });
 }
+
+export function mergeLiveQuotesIntoUniverse(
+  universe: NseFullUniversePayload,
+  liveQuotes: Record<string, LiveQuoteTick>,
+  instruments?: Record<string, OhlcBar[]>,
+  meta?: {
+    activeBroker?: string;
+    liveFeedSource?: MarketDataSource;
+  }
+): NseFullUniversePayload {
+  const hasQuotes = Object.keys(liveQuotes).length > 0;
+  const hasMetaChange =
+    (meta?.activeBroker && meta.activeBroker !== universe.activeBroker) ||
+    (meta?.liveFeedSource && meta.liveFeedSource !== universe.liveFeedSource);
+  if (!hasQuotes && !instruments && !hasMetaChange) {
+    return universe;
+  }
+
+  let changed = Boolean(hasMetaChange);
+  let advances = 0;
+  let declines = 0;
+  let unchanged = 0;
+  let pricedCount = 0;
+  let liveQuoteCount = 0;
+
+  const securities = universe.securities.map((sec) => {
+    const tick = liveQuotes[sec.symbol];
+    let updated = sec;
+
+    if (tick && Number.isFinite(tick.price) && tick.price > 0) {
+      const nextPrevClose = tick.prevClose > 0 ? tick.prevClose : sec.prevClose;
+      const nextChange =
+        nextPrevClose && nextPrevClose > 0
+          ? Number((tick.price - nextPrevClose).toFixed(2))
+          : tick.change;
+      const nextHigh = tick.dayHigh && tick.dayHigh > 0 ? tick.dayHigh : sec.high;
+      const nextLow = tick.dayLow && tick.dayLow > 0 ? tick.dayLow : sec.low;
+      const nextVol = tick.dayVolume && tick.dayVolume > 0 ? tick.dayVolume : sec.volume;
+
+      if (tick.source !== 'SNAPSHOT') {
+        liveQuoteCount++;
+      }
+
+      if (
+        sec.ltp !== tick.price ||
+        sec.changePct !== tick.changePct ||
+        sec.change !== nextChange ||
+        sec.prevClose !== nextPrevClose ||
+        sec.high !== nextHigh ||
+        sec.low !== nextLow ||
+        sec.volume !== nextVol
+      ) {
+        changed = true;
+        updated = {
+          ...sec,
+          ltp: tick.price,
+          change: nextChange,
+          changePct: tick.changePct,
+          prevClose: nextPrevClose,
+          high: nextHigh,
+          low: nextLow,
+          volume: nextVol,
+        };
+      }
+    } else {
+      const bars = instruments?.[sec.symbol];
+      if (bars && bars.length >= 2) {
+        const last = bars[bars.length - 1];
+        const prev = bars[bars.length - 2];
+        if (last.close > 0) {
+          const chg = Number((last.close - prev.close).toFixed(2));
+          const chgPct =
+            prev.close > 0 ? Number((((last.close - prev.close) / prev.close) * 100).toFixed(2)) : 0;
+          const nextVol = last.volume > 0 ? last.volume : sec.volume;
+          if (
+            sec.ltp !== last.close ||
+            sec.prevClose !== prev.close ||
+            sec.change !== chg ||
+            sec.changePct !== chgPct ||
+            sec.volume !== nextVol
+          ) {
+            changed = true;
+            updated = {
+              ...sec,
+              ltp: last.close,
+              prevClose: prev.close,
+              open: last.open,
+              high: last.high,
+              low: last.low,
+              change: chg,
+              changePct: chgPct,
+              volume: nextVol,
+            };
+          }
+        }
+      }
+    }
+
+    if (updated.ltp !== null && updated.ltp > 0) pricedCount++;
+    if (updated.changePct !== null) {
+      if (updated.changePct > 0.01) advances++;
+      else if (updated.changePct < -0.01) declines++;
+      else unchanged++;
+    }
+
+    return updated;
+  });
+
+  if (!changed && universe.liveQuoteCount === liveQuoteCount) {
+    return universe;
+  }
+
+  return {
+    ...universe,
+    activeBroker: meta?.activeBroker ?? universe.activeBroker,
+    liveFeedSource: meta?.liveFeedSource ?? universe.liveFeedSource,
+    liveQuoteCount,
+    pricedCount,
+    advances,
+    declines,
+    unchanged,
+    securities,
+  };
+}
+

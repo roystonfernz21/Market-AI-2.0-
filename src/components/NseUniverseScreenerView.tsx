@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDownUp,
   ChevronLeft,
@@ -7,6 +7,8 @@ import {
   FlaskConical,
   LineChart,
   Loader2,
+  Pause,
+  Play,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -18,8 +20,9 @@ import {
   NseUniverseSortKey,
   filterAndSortNseUniverse,
 } from '../engine/nseFullUniverse';
-import { LiveQuoteTick } from '../engine/liveStream';
+import { LiveQuoteTick, formatIstTimeMs } from '../engine/liveStream';
 import { TradeSignal } from '../engine/types';
+import { UserBrokerConfigPayload } from './BrokerConnectControl';
 
 export type NseSecurityDestination = 'chart' | 'backtest' | 'alpha' | 'risk' | 'strategy';
 
@@ -30,9 +33,15 @@ interface NseUniverseScreenerViewProps {
   batchLoading?: boolean;
   loadedSymbols: Set<string>;
   liveQuotes: Record<string, LiveQuoteTick>;
+  brokerStatus?: UserBrokerConfigPayload | null;
+  syncingQuotes?: boolean;
+  streamPaused?: boolean;
+  lastTickMs?: number | null;
+  onToggleStreamPaused?: () => void;
   signals?: TradeSignal[];
   onRefreshUniverse: () => void;
   onBatchLoadSecurities?: (secs: NseUniverseSecurity[]) => void;
+  onVisibleSymbolsChange?: (symbols: string[]) => void;
   onOpenSecurity: (sec: NseUniverseSecurity, destination: NseSecurityDestination) => void;
 }
 
@@ -55,9 +64,15 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
   batchLoading = false,
   loadedSymbols,
   liveQuotes,
+  brokerStatus = null,
+  syncingQuotes = false,
+  streamPaused = false,
+  lastTickMs = null,
+  onToggleStreamPaused,
   signals = [],
   onRefreshUniverse,
   onBatchLoadSecurities,
+  onVisibleSymbolsChange,
   onOpenSecurity,
 }) => {
   const [search, setSearch] = useState('');
@@ -66,6 +81,34 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
   const [sortBy, setSortBy] = useState<NseUniverseSortKey>('turnover');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [page, setPage] = useState(1);
+
+  // Per-row 1s LTP change flash (green/red for 650ms on tick delta)
+  const prevLtpRef = useRef<Record<string, number>>({});
+  const [rowFlash, setRowFlash] = useState<Record<string, 'up' | 'down'>>({});
+
+  useEffect(() => {
+    const updates: Record<string, 'up' | 'down'> = {};
+    for (const [sym, tick] of Object.entries(liveQuotes)) {
+      if (!tick || tick.price <= 0) continue;
+      const prev = prevLtpRef.current[sym];
+      if (prev !== undefined && prev !== tick.price) {
+        updates[sym] = tick.price > prev ? 'up' : 'down';
+      }
+      prevLtpRef.current[sym] = tick.price;
+    }
+    if (Object.keys(updates).length === 0) return;
+    setRowFlash((prev) => ({ ...prev, ...updates }));
+    const timer = window.setTimeout(() => {
+      setRowFlash((prev) => {
+        const next = { ...prev };
+        for (const sym of Object.keys(updates)) {
+          delete next[sym];
+        }
+        return next;
+      });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [liveQuotes]);
 
   const signalBySymbol = useMemo(
     () => new Map(signals.map((s) => [s.symbol, s])),
@@ -91,6 +134,95 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
     [filteredSecurities, pageStart]
   );
 
+  const lastEmittedSymbolsKeyRef = useRef<string>('');
+  useEffect(() => {
+    if (!onVisibleSymbolsChange) return;
+    const syms = pageRows
+      .filter((s) => s.securityType !== 'INDEX')
+      .map((s) => s.symbol)
+      .slice(0, 50);
+    const key = syms.join(',');
+    if (key && key !== lastEmittedSymbolsKeyRef.current) {
+      lastEmittedSymbolsKeyRef.current = key;
+      onVisibleSymbolsChange(syms);
+    }
+  }, [pageRows, onVisibleSymbolsChange]);
+
+  const feedSummary = useMemo(() => {
+    if (!universe) {
+      return { label: 'Syncing...', toneClass: 'text-[#38BDF8]', subLabel: 'Fetching NSE master' };
+    }
+    const brokerErr = brokerStatus?.connected && brokerStatus.lastBrokerError;
+    if (brokerErr) {
+      return {
+        label:
+          brokerStatus.feedMode === 'FYERS_1S'
+            ? 'Fyers Attention'
+            : brokerStatus.feedMode === 'UPSTOX_LIVE'
+              ? 'Upstox Attention'
+              : brokerStatus.feedMode === 'ANGEL_ONE_LIVE'
+                ? 'Angel Attention'
+                : 'Dhan Attention',
+        toneClass: 'text-[#F59E0B]',
+        subLabel: 'Refresh daily token',
+      };
+    }
+
+    const liveRowsOnPage = pageRows.filter((r) => {
+      const q = liveQuotes[r.symbol];
+      return q && q.price > 0 && q.source !== 'SNAPSHOT';
+    }).length;
+    const totalLiveCount = Math.max(universe.liveQuoteCount ?? 0, liveRowsOnPage);
+
+    if (brokerStatus?.connected) {
+      const brokerLabel =
+        brokerStatus.feedMode === 'FYERS_1S'
+          ? 'Fyers 1s Live'
+          : brokerStatus.feedMode === 'UPSTOX_LIVE'
+            ? 'Upstox API Live'
+            : brokerStatus.feedMode === 'ANGEL_ONE_LIVE'
+              ? 'Angel One Live'
+              : brokerStatus.feedMode === 'DHAN_LIVE'
+                ? 'DhanHQ v2 Live'
+                : 'Broker Live';
+      return {
+        label: brokerLabel,
+        toneClass: 'text-[#22C55E]',
+        subLabel: syncingQuotes
+          ? 'Streaming page...'
+          : totalLiveCount > 0
+            ? `${totalLiveCount} live quotes`
+            : 'Broker active',
+      };
+    }
+
+    const src = universe.liveFeedSource;
+    if (src === 'NSE_FYERS_LIVE') {
+      return { label: 'Fyers API v3 Live', toneClass: 'text-[#22C55E]', subLabel: `${totalLiveCount} live quotes` };
+    }
+    if (src === 'NSE_UPSTOX_LIVE') {
+      return { label: 'Upstox API Live', toneClass: 'text-[#22C55E]', subLabel: `${totalLiveCount} live quotes` };
+    }
+    if (src === 'NSE_ANGEL_LIVE') {
+      return { label: 'Angel One Live', toneClass: 'text-[#22C55E]', subLabel: `${totalLiveCount} live quotes` };
+    }
+    if (src === 'NSE_DHAN_LIVE') {
+      return { label: 'DhanHQ v2 Live', toneClass: 'text-[#22C55E]', subLabel: `${totalLiveCount} live quotes` };
+    }
+    if (universe.source === 'NSE_ARCHIVES_LIVE') {
+      return {
+        label: 'NSE Official Live',
+        toneClass: 'text-[#22C55E]',
+        subLabel: totalLiveCount > 0 ? `${totalLiveCount} streaming` : 'Bhavcopy synced',
+      };
+    }
+    return {
+      label: 'Core F&O Snapshot',
+      toneClass: 'text-[#F59E0B]',
+      subLabel: 'Connect broker for 1s',
+    };
+  }, [universe, brokerStatus, pageRows, liveQuotes, syncingQuotes]);
+
   const handleSort = (key: NseUniverseSortKey) => {
     if (sortBy === key) {
       setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
@@ -108,16 +240,34 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
     >
       {/* Header + Freshness Metrics */}
       <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#1E293B]">
-        <div>
+        <div className="flex-1 min-w-[260px]">
           <h2 className="text-base font-semibold text-white">
             All NSE Listed Securities Directory &amp; Screener
           </h2>
           <p className="text-xs text-[#94A3B8] mt-0.5">
-            Synced directly from official NSE Archives (Equities, ETFs &amp; latest Bhavcopy). Click any stock to load live Yahoo Finance multi-timeframe candles, technical indicators, news, and Backtest Lab.
+            Synced directly from official NSE Archives &amp; streamed live via your connected broker API (or market fallback). Click any stock to load live multi-timeframe candles, indicators, news, and Backtest Lab.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto min-w-0">
+          {onToggleStreamPaused && (
+            <button
+              type="button"
+              aria-pressed={!streamPaused}
+              onClick={onToggleStreamPaused}
+              className={`h-8 px-3 text-xs font-medium rounded-md border transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                streamPaused
+                  ? 'bg-[#0B111A] border-[#1E293B] text-[#94A3B8] hover:text-white'
+                  : 'bg-[#089981]/15 border-[#089981]/50 text-[#34D399]'
+              }`}
+            >
+              {streamPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+              <span>
+                1s Stream: {streamPaused ? 'Paused' : 'LIVE'}
+                {!streamPaused && lastTickMs ? ` · ${formatIstTimeMs(lastTickMs)}` : ''}
+              </span>
+            </button>
+          )}
           {onBatchLoadSecurities && filteredSecurities.length > 0 && (
             <button
               type="button"
@@ -195,20 +345,11 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
         </div>
         <div className="bg-[#0B111A] border border-[#1E293B] rounded-md px-3.5 py-2.5">
           <div className="text-[11px] text-[#94A3B8]">Feed Source</div>
-          <div
-            className={`text-xs font-mono font-semibold mt-1.5 truncate ${
-              !universe
-                ? 'text-[#38BDF8]'
-                : universe.source === 'NSE_ARCHIVES_LIVE'
-                  ? 'text-[#22C55E]'
-                  : 'text-[#F59E0B]'
-            }`}
-          >
-            {!universe
-              ? 'Syncing...'
-              : universe.source === 'NSE_ARCHIVES_LIVE'
-                ? 'NSE Official Live'
-                : 'Core F&O Snapshot'}
+          <div className={`text-xs font-mono font-semibold mt-1 truncate ${feedSummary.toneClass}`}>
+            {feedSummary.label}
+          </div>
+          <div className="text-[10px] font-mono text-[#64748B] truncate mt-0.5">
+            {feedSummary.subLabel}
           </div>
         </div>
       </div>
@@ -409,16 +550,26 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
             ) : (
               pageRows.map((sec) => {
                 const live = liveQuotes[sec.symbol];
-                const ltp = live ? live.price : sec.ltp;
-                const chgPct = live ? live.changePct : sec.changePct;
+                const hasLiveStreamTick = Boolean(live && live.price > 0 && live.source !== 'SNAPSHOT');
+                const ltp = live && live.price > 0 ? live.price : sec.ltp;
+                const chgPct = live && live.price > 0 ? live.changePct : sec.changePct;
+                const displayVol =
+                  live && live.dayVolume && live.dayVolume > 0 ? live.dayVolume : sec.volume;
                 const isBusy = loadingSymbol === sec.symbol;
                 const isLoaded = loadedSymbols.has(sec.symbol);
                 const sig = signalBySymbol.get(sec.symbol);
+                const flash = rowFlash[sec.symbol];
 
                 return (
                   <tr
                     key={sec.symbol}
-                    className="hover:bg-[#1E293B]/45 transition-colors"
+                    className={`transition-colors ${
+                      flash === 'up'
+                        ? 'bg-[#22C55E]/15'
+                        : flash === 'down'
+                          ? 'bg-[#EF4444]/15'
+                          : 'hover:bg-[#1E293B]/45'
+                    }`}
                   >
                     <td className="py-2.5 px-3 font-sans max-w-[260px]">
                       <div className="flex items-center gap-1.5 flex-wrap">
@@ -429,6 +580,13 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                         >
                           {sec.symbol}
                         </button>
+                        {hasLiveStreamTick && (
+                          <span
+                            className="inline-block w-1.5 h-1.5 rounded-full bg-[#22C55E]"
+                            title={`Live via ${live?.source}`}
+                            aria-label="Live streaming price"
+                          />
+                        )}
                         {sec.isFoCore && (
                           <span className="text-[10px] font-mono text-[#38BDF8]">F&amp;O</span>
                         )}
@@ -462,10 +620,25 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                     >
                       {sec.industry}
                     </td>
-                    <td className="py-2.5 px-2 text-right text-white font-semibold whitespace-nowrap">
-                      {ltp !== null
-                        ? `₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-                        : '—'}
+                    <td className="py-2.5 px-2 text-right whitespace-nowrap">
+                      <div
+                        className={`font-semibold ${
+                          flash === 'up'
+                            ? 'text-[#22C55E]'
+                            : flash === 'down'
+                              ? 'text-[#EF4444]'
+                              : 'text-white'
+                        }`}
+                      >
+                        {ltp !== null
+                          ? `₹${ltp.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                          : '—'}
+                      </div>
+                      {live?.timestampMs && (
+                        <div className="text-[10px] text-[#64748B]">
+                          {formatIstTimeMs(live.timestampMs)}
+                        </div>
+                      )}
                     </td>
                     <td
                       className={`py-2.5 px-2 text-right whitespace-nowrap font-medium ${
@@ -479,12 +652,12 @@ export const NseUniverseScreenerView: React.FC<NseUniverseScreenerViewProps> = (
                       {chgPct !== null ? `${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%` : '—'}
                     </td>
                     <td className="py-2.5 px-2 text-right text-[#CBD5E1] whitespace-nowrap">
-                      {sec.volume !== null
-                        ? sec.volume >= 1_000_000
-                          ? `${(sec.volume / 1_000_000).toFixed(2)}M`
-                          : sec.volume >= 1_000
-                            ? `${(sec.volume / 1_000).toFixed(1)}K`
-                            : sec.volume.toLocaleString('en-IN')
+                      {displayVol !== null
+                        ? displayVol >= 1_000_000
+                          ? `${(displayVol / 1_000_000).toFixed(2)}M`
+                          : displayVol >= 1_000
+                            ? `${(displayVol / 1_000).toFixed(1)}K`
+                            : displayVol.toLocaleString('en-IN')
                         : '—'}
                     </td>
                     <td className="py-2.5 px-2 text-right text-[#CBD5E1] whitespace-nowrap">

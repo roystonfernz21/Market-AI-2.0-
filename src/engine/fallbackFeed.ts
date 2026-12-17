@@ -54,7 +54,7 @@ export function generateFallbackSeries(
   basePrice: number,
   sector: SectorName,
   barsCount = 260,
-  interval: '1wk' | '1d' | '60m' | '30m' | '15m' = '1d'
+  interval: '1wk' | '1d' | '60m' | '30m' | '15m' | '5m' | '1m' = '1d'
 ): OhlcBar[] {
   const rand = mulberry32(hashSeed(`nse-${symbolKey}-${interval}-v2`));
   const regime = SECTOR_REGIMES[sector] ?? { drift: 0.0004, recentKick: 0.001, vol: 0.014 };
@@ -69,7 +69,11 @@ export function generateFallbackSeries(
           ? 0.42
           : interval === '30m'
             ? 0.3
-            : 0.22;
+            : interval === '15m'
+              ? 0.22
+              : interval === '5m'
+                ? 0.14
+                : 0.08;
   const barVol = regime.vol * volScale;
   const barDrift = regime.drift * (interval === '1wk' ? 4.5 : interval === '1d' ? 1 : 0.16);
   const stepMs =
@@ -81,7 +85,11 @@ export function generateFallbackSeries(
           ? 3_600_000
           : interval === '30m'
             ? 1_800_000
-            : 900_000;
+            : interval === '15m'
+              ? 900_000
+              : interval === '5m'
+                ? 300_000
+                : 60_000;
 
   const tradingDates: Date[] = [];
   const cursor = new Date();
@@ -129,13 +137,18 @@ export function generateFallbackSeries(
 
     const baseVol = Math.round(
       (850_000 + (hashSeed(symbolKey) % 4_200_000)) *
-        (interval === '1wk' ? 4.8 : interval === '1d' ? 1 : 0.14)
+        (interval === '1wk' ? 4.8 : interval === '1d' ? 1 : interval === '1m' ? 0.04 : 0.14)
     );
     const volSpike = Math.abs(dailyRet) > barVol * 1.15 ? 1.8 : 0.72 + rand() * 0.65;
     const volume = Math.round(baseVol * volSpike);
 
     const d = tradingDates[i];
-    const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
+    const isIntraday =
+      interval === '60m' ||
+      interval === '30m' ||
+      interval === '15m' ||
+      interval === '5m' ||
+      interval === '1m';
     const timeLabel = isIntraday
       ? new Date(d.getTime() + 5.5 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
       : d.toISOString().slice(0, 10);

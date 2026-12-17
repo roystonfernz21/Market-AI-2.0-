@@ -14,6 +14,9 @@ export interface LiveQuoteTick {
   source:
     | 'FYERS_WS_1S'
     | 'FYERS_REST_QUOTE'
+    | 'UPSTOX_REST_QUOTE'
+    | 'ANGEL_REST_QUOTE'
+    | 'DHAN_REST_QUOTE'
     | 'YAHOO_WS_STREAM'
     | 'YAHOO_QUOTE_POLL'
     | 'SNAPSHOT';
@@ -34,6 +37,7 @@ export type StreamServerMessage =
 export type StreamClientMessage = {
   type: 'stream:subscribe';
   focusSymbol: string;
+  watchSymbols?: string[];
 };
 
 export interface DecodedYahooTick {

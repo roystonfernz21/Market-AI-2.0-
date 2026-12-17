@@ -32,8 +32,12 @@ import {
 } from './server/fyersClient';
 import {
   UserBrokerRecord,
+  clearBrokerRuntimeError,
+  getBrokerRuntimeStatus,
   getUserBrokerVault,
   isSupportedBroker,
+  resetBrokerRuntimeStatus,
+  setBrokerRuntimeStatus,
   toPublicBrokerSummary,
 } from './server/userBrokerVault';
 import {
@@ -41,6 +45,8 @@ import {
   exchangeUpstoxAuthCode,
   fetchUserBrokerCandles,
   fetchUserBrokerQuotesBatch,
+  getBrokerDisplayName,
+  getFeedSourceForBroker,
   verifyBrokerAccessToken,
 } from './server/brokerLiveClient';
 import {
@@ -69,6 +75,7 @@ import {
   LiveQuoteTick,
   StreamClientMessage,
   StreamServerMessage,
+  applyLiveTickToCandles,
   decodeYahooPricingData,
 } from './src/engine/liveStream';
 import {
@@ -76,7 +83,13 @@ import {
   parseGoogleNewsRss,
   summarizeNewsSentiment,
 } from './src/engine/newsSentiment';
-import { MarketOverviewPayload, OhlcBar, SectorName } from './src/engine/types';
+import {
+  MarketDataSource,
+  MarketOverviewPayload,
+  OhlcBar,
+  SectorName,
+  isLiveMarketSource,
+} from './src/engine/types';
 import {
   RRG_INDEX_DEFINITIONS,
   RRG_INDEX_MAP,
@@ -90,13 +103,15 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const YAHOO_HOST = 'https://query1.finance.yahoo.com';
-const ALLOWED_INTERVALS = new Set(['1wk', '1d', '60m', '30m', '15m']);
+const ALLOWED_INTERVALS = new Set(['1wk', '1d', '60m', '30m', '15m', '5m', '1m']);
 const INTERVAL_DEFAULT_RANGE: Record<string, string> = {
   '1wk': '5y',
   '1d': '2y',
   '60m': '6mo',
   '30m': '60d',
   '15m': '60d',
+  '5m': '15d',
+  '1m': '5d',
 };
 
 interface YahooChartResponse {
@@ -238,7 +253,12 @@ async function fetchYahooCandles(
         }
 
         const ms = timestamps[i] * 1000;
-        const isIntraday = interval === '60m' || interval === '30m' || interval === '15m';
+        const isIntraday =
+          interval === '60m' ||
+          interval === '30m' ||
+          interval === '15m' ||
+          interval === '5m' ||
+          interval === '1m';
         const isoDate = isIntraday
           ? new Date(ms + 5.5 * 3600_000).toISOString().slice(0, 16).replace('T', ' ')
           : new Date(ms).toISOString().slice(0, 10);
@@ -263,27 +283,209 @@ async function fetchYahooCandles(
   return null;
 }
 
+interface ActiveBrokerContext {
+  userId?: string;
+  userRecord: UserBrokerRecord | null;
+  fyersFallback: ReturnType<typeof getFyersSession>;
+  cacheScope: string;
+  feedSource: MarketDataSource;
+  activeBrokerLabel: string;
+}
+
+const SYMBOL_TO_RRG_INDEX_KEY: Partial<Record<string, string>> = {
+  '^NSEI': 'NIFTY',
+  '^NSEBANK': 'BANKNIFTY',
+  '^INDIAVIX': 'INDIAVIX',
+  '^BSESN': 'SENSEX',
+  '^CNXAUTO': 'AUTO',
+  '^CNXIT': 'IT',
+  '^CNXPHARMA': 'PHARMA',
+  '^CNXFMCG': 'FMCG',
+  '^CNXMETAL': 'METAL',
+  '^CNXENERGY': 'ENERGY',
+  '^CNXREALTY': 'REALTY',
+  '^CNXINFRA': 'INFRA',
+  '^CNXMEDIA': 'MEDIA',
+  '^CNXPSUBANK': 'PSU_BANK',
+  '^CNXCONSUM': 'CONSUMPTION',
+  '^CNXCMDT': 'COMMODITIES',
+  '^CNXSERVICE': 'SERVICES',
+  'NIFTY_FIN_SERVICE.NS': 'FINNIFTY',
+  'NIFTY_PVT_BANK.NS': 'PVT_BANK',
+  'NIFTY_HEALTHCARE.NS': 'HEALTHCARE',
+  'NIFTY_OIL_AND_GAS.NS': 'OIL_GAS',
+  'NIFTY_CONSR_DURBL.NS': 'CONSR_DURBL',
+};
+
+function normalizeBrokerLookupSymbol(symbol: string): string {
+  const upper = symbol.trim().toUpperCase();
+  return SYMBOL_TO_RRG_INDEX_KEY[upper] ?? upper;
+}
+
+function resolveActiveBrokerContext(userId?: string): ActiveBrokerContext {
+  const vault = getUserBrokerVault();
+  const userRecord = userId ? vault.getUserBroker(userId) : null;
+  if (userRecord && userRecord.accessToken && userRecord.clientId) {
+    return {
+      userId: userRecord.userId,
+      userRecord,
+      fyersFallback: null,
+      cacheScope: `broker:${userRecord.userId}:${userRecord.broker}:${userRecord.tokenSavedAt ?? 0}`,
+      feedSource: getFeedSourceForBroker(userRecord.broker),
+      activeBrokerLabel: getBrokerDisplayName(userRecord.broker),
+    };
+  }
+
+  // If no explicit userId (e.g. startup warmup) or user hasn't saved a broker, check server Fyers session
+  const fyersFallback = getFyersSession();
+  if (fyersFallback) {
+    return {
+      userId,
+      userRecord: null,
+      fyersFallback,
+      cacheScope: `fyers:global:${fyersFallback.connectedAt}`,
+      feedSource: 'NSE_FYERS_LIVE',
+      activeBrokerLabel: 'Fyers API v3',
+    };
+  }
+
+  return {
+    userId,
+    userRecord: null,
+    fyersFallback: null,
+    cacheScope: 'public',
+    feedSource: 'NSE_YAHOO_LIVE',
+    activeBrokerLabel: 'Free Market Feed',
+  };
+}
+
+function recordBrokerFailure(ctx: ActiveBrokerContext, msg: string): void {
+  if (!ctx.userId || !msg) return;
+  setBrokerRuntimeStatus(ctx.userId, {
+    lastError: msg,
+    lastErrorAt: Date.now(),
+  });
+}
+
+function recordBrokerSuccess(ctx: ActiveBrokerContext, source: MarketDataSource, count?: number): void {
+  if (!ctx.userId) return;
+  clearBrokerRuntimeError(ctx.userId);
+  setBrokerRuntimeStatus(ctx.userId, {
+    lastLiveAt: Date.now(),
+    lastFeedSource: source,
+    ...(typeof count === 'number' ? { liveSymbolsCount: count } : {}),
+  });
+}
+
+function lookupSymbolSeries(symbol: string): string {
+  const sym = symbol.trim().toUpperCase();
+  return nseUniverseSymbolMap.get(sym)?.series ?? 'EQ';
+}
+
+function lookupSymbolIsin(symbol: string): string | undefined {
+  const sym = symbol.trim().toUpperCase();
+  return nseUniverseSymbolMap.get(sym)?.isin;
+}
+
+async function fetchBrokerBarsForSymbol(
+  ctx: ActiveBrokerContext,
+  symbol: string,
+  interval: string,
+  years = 2
+): Promise<{ candles: OhlcBar[]; source: MarketDataSource } | null> {
+  const brokerSym = normalizeBrokerLookupSymbol(symbol);
+  const series = lookupSymbolSeries(brokerSym);
+  const isin = lookupSymbolIsin(brokerSym);
+
+  if (ctx.userRecord) {
+    const res = await fetchUserBrokerCandles(ctx.userRecord, brokerSym, interval, {
+      series,
+      isin,
+      years,
+      onError: (err) => recordBrokerFailure(ctx, err),
+    });
+    if (res && res.candles.length >= 20) {
+      recordBrokerSuccess(ctx, res.source);
+      return res;
+    }
+    return null;
+  }
+
+  if (ctx.fyersFallback) {
+    const bars = await fetchFyersHistoryCandles(brokerSym, interval, series, {
+      clientId: ctx.fyersFallback.clientId,
+      accessToken: ctx.fyersFallback.accessToken,
+    }, {
+      years,
+      onError: (err) => recordBrokerFailure(ctx, err),
+    });
+    if (bars && bars.length >= 20) {
+      recordBrokerSuccess(ctx, 'NSE_FYERS_LIVE');
+      return { candles: bars, source: 'NSE_FYERS_LIVE' };
+    }
+  }
+
+  return null;
+}
+
+async function fetchBrokerQuotesForSymbols(
+  ctx: ActiveBrokerContext,
+  symbols: string[],
+  yahooLookupFn: (sym: string) => string
+): Promise<LiveQuoteTick[]> {
+  if (symbols.length === 0) return [];
+  if (ctx.userRecord) {
+    const ticks = await fetchUserBrokerQuotesBatch(ctx.userRecord, symbols, yahooLookupFn, {
+      seriesLookup: lookupSymbolSeries,
+      isinLookup: lookupSymbolIsin,
+      onError: (err) => recordBrokerFailure(ctx, err),
+    });
+    if (ticks.length > 0) {
+      recordBrokerSuccess(ctx, ctx.feedSource, ticks.length);
+    }
+    return ticks;
+  }
+
+  if (ctx.fyersFallback) {
+    const ticks = await fetchFyersQuotesBatch(
+      symbols,
+      yahooLookupFn,
+      {
+        clientId: ctx.fyersFallback.clientId,
+        accessToken: ctx.fyersFallback.accessToken,
+      },
+      {
+        seriesLookup: lookupSymbolSeries,
+        onError: (err) => recordBrokerFailure(ctx, err),
+      }
+    );
+    if (ticks.length > 0) {
+      recordBrokerSuccess(ctx, 'NSE_FYERS_LIVE', ticks.length);
+    }
+    return ticks;
+  }
+
+  return [];
+}
+
 async function fetchLiveNseCandlesWithFailover(
   symbol: string,
   yahooSymbol: string,
   range: string,
   interval: string,
-  userId?: string
-): Promise<{ candles: OhlcBar[]; source: string } | null> {
-  if (userId) {
-    const userBroker = getUserBrokerVault().getUserBroker(userId);
-    if (userBroker && userBroker.accessToken) {
-      const userBrokerResult = await fetchUserBrokerCandles(userBroker, symbol, interval);
-      if (userBrokerResult && userBrokerResult.candles.length >= 20) {
-        return userBrokerResult;
-      }
-    }
-  }
-
-  if (getFyersSession()) {
-    const fyersBars = await fetchFyersHistoryCandles(symbol, interval);
-    if (fyersBars && fyersBars.length >= 20) {
-      return { candles: fyersBars, source: 'NSE_FYERS_LIVE' };
+  userId?: string,
+  years = 2
+): Promise<{ candles: OhlcBar[]; source: MarketDataSource } | null> {
+  const ctx = resolveActiveBrokerContext(userId);
+  if (ctx.userRecord || ctx.fyersFallback) {
+    const brokerResult = await fetchBrokerBarsForSymbol(ctx, symbol, interval, years);
+    if (brokerResult && brokerResult.candles.length >= 20) {
+      const latestTick = latestQuotes.get(symbol.toUpperCase().trim());
+      const patched =
+        latestTick && latestTick.source !== 'SNAPSHOT'
+          ? applyLiveTickToCandles(brokerResult.candles, latestTick)
+          : brokerResult.candles;
+      return { candles: patched, source: brokerResult.source };
     }
   }
 
@@ -300,7 +502,7 @@ async function fetchLiveNseCandlesWithFailover(
   return null;
 }
 
-let cachedOverview: { expiresAt: number; payload: MarketOverviewPayload } | null = null;
+const cachedOverviewMap = new Map<string, { expiresAt: number; payload: MarketOverviewPayload }>();
 
 // ==================== FULL NSE 2,700+ SECURITIES ARCHIVES SYNC ====================
 const NSE_ARCHIVES_HOST = 'https://nsearchives.nseindia.com';
@@ -456,29 +658,47 @@ async function fetchNseFullUniverse(forceRefresh = false): Promise<NseFullUniver
 }
 
 // ==================== STOCKMOJO 24-SECTOR RRG LIVE DATA & CONSTITUENT DRILL-DOWN ====================
-let cachedRrgSectors: { expiresAt: number; payload: RrgSectorsApiPayload } | null = null;
-let rrgSectorsInFlight: Promise<RrgSectorsApiPayload> | null = null;
+const cachedRrgSectorsMap = new Map<string, { expiresAt: number; payload: RrgSectorsApiPayload }>();
+const rrgSectorsInFlightMap = new Map<string, Promise<RrgSectorsApiPayload>>();
 const cachedRrgConstituents = new Map<
-  RrgSectorId,
+  string,
   { expiresAt: number; payload: RrgConstituentsApiPayload }
 >();
 const rrgConstituentBarsCache = new Map<string, { expiresAt: number; bars: OhlcBar[] }>();
 
-async function fetchCachedStockDailyBars(symbol: string): Promise<OhlcBar[] | null> {
+async function fetchCachedStockDailyBars(
+  symbol: string,
+  userId?: string
+): Promise<OhlcBar[] | null> {
   const sym = symbol.toUpperCase().trim();
-  const cached = rrgConstituentBarsCache.get(sym);
+  const ctx = resolveActiveBrokerContext(userId);
+  const cacheKey = `${ctx.cacheScope}:${sym}`;
+  const cached = rrgConstituentBarsCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.bars;
   }
-  // Reuse already-fetched 2y daily bars from live market overview if present
-  const fromOverview = cachedOverview?.payload.instruments?.[sym];
-  if (fromOverview && fromOverview.length >= 40 && cachedOverview?.payload.source === 'NSE_YAHOO_LIVE') {
-    rrgConstituentBarsCache.set(sym, { expiresAt: Date.now() + 15 * 60_000, bars: fromOverview });
+
+  const overviewCached = cachedOverviewMap.get(ctx.cacheScope);
+  const fromOverview = overviewCached?.payload.instruments?.[sym];
+  if (fromOverview && fromOverview.length >= 40 && isLiveMarketSource(overviewCached?.payload.source)) {
+    rrgConstituentBarsCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60_000, bars: fromOverview });
     return fromOverview;
   }
+
+  if (ctx.userRecord || ctx.fyersFallback) {
+    const brokerRes = await fetchBrokerBarsForSymbol(ctx, sym, '1d');
+    if (brokerRes && brokerRes.candles.length >= 30) {
+      rrgConstituentBarsCache.set(cacheKey, {
+        expiresAt: Date.now() + 15 * 60_000,
+        bars: brokerRes.candles,
+      });
+      return brokerRes.candles;
+    }
+  }
+
   const bars = await fetchYahooCandles(`${sym}.NS`, '2y', '1d');
   if (bars && bars.length >= 30) {
-    rrgConstituentBarsCache.set(sym, { expiresAt: Date.now() + 15 * 60_000, bars });
+    rrgConstituentBarsCache.set(cacheKey, { expiresAt: Date.now() + 15 * 60_000, bars });
     return bars;
   }
   return null;
@@ -495,29 +715,41 @@ const OVERVIEW_TO_RRG_SECTOR_MAP: Partial<Record<RrgSectorId, string>> = {
   FINNIFTY: 'Financials',
 };
 
-async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsApiPayload> {
+async function fetchRrgSectorsSeries(
+  forceRefresh = false,
+  userId?: string
+): Promise<RrgSectorsApiPayload> {
+  const ctx = resolveActiveBrokerContext(userId);
+  const scopeKey = ctx.cacheScope;
   const now = Date.now();
-  if (!forceRefresh && cachedRrgSectors && cachedRrgSectors.expiresAt > now) {
-    return cachedRrgSectors.payload;
+  const cached = cachedRrgSectorsMap.get(scopeKey);
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return cached.payload;
   }
-  if (!forceRefresh && rrgSectorsInFlight) {
-    return rrgSectorsInFlight;
+  const existingInFlight = rrgSectorsInFlightMap.get(scopeKey);
+  if (!forceRefresh && existingInFlight) {
+    return existingInFlight;
   }
 
   const run = (async (): Promise<RrgSectorsApiPayload> => {
     const series: Record<string, OhlcBar[]> = {};
     let liveCount = 0;
+    let brokerLiveCount = 0;
+    const hasBroker = Boolean(ctx.userRecord || ctx.fyersFallback);
 
-    // 0. Instant zero-latency reuse from cachedOverview if live
-    if (!forceRefresh && cachedOverview?.payload.source === 'NSE_YAHOO_LIVE') {
-      const ov = cachedOverview.payload;
+    // 0. Instant zero-latency reuse from same-scope overview if live
+    const scopedOverview = cachedOverviewMap.get(scopeKey);
+    if (!forceRefresh && scopedOverview && isLiveMarketSource(scopedOverview.payload.source)) {
+      const ov = scopedOverview.payload;
       if (ov.instruments.NIFTY?.length >= 40) {
         series.NIFTY = ov.instruments.NIFTY;
         liveCount++;
+        if (ov.source !== 'NSE_YAHOO_LIVE') brokerLiveCount++;
       }
       if (ov.instruments.BANKNIFTY?.length >= 40) {
         series.BANKNIFTY = ov.instruments.BANKNIFTY;
         liveCount++;
+        if (ov.source !== 'NSE_YAHOO_LIVE') brokerLiveCount++;
       }
       for (const [rrgId, secKey] of Object.entries(OVERVIEW_TO_RRG_SECTOR_MAP)) {
         if (!secKey) continue;
@@ -525,61 +757,53 @@ async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsAp
         if (bars && bars.length >= 40) {
           series[rrgId] = bars;
           liveCount++;
+          if (ov.source !== 'NSE_YAHOO_LIVE') brokerLiveCount++;
         }
       }
     }
 
-    // 1. Fetch all remaining direct Yahoo index/ETF feeds AND composite constituent baskets IN PARALLEL
-    //    (keeps total wall-clock latency to ~2-4s even on Render Free Tier instead of 7 sequential rounds)
-    const directDefsToFetch = RRG_INDEX_DEFINITIONS.filter(
-      (d) => Boolean(d.yahooSymbol) && !series[d.id]
-    );
-    const knownCompositeDefs = RRG_INDEX_DEFINITIONS.filter((d) => !d.yahooSymbol && !series[d.id]);
-    const compositeStockSymbols = new Set<string>();
-    for (const def of knownCompositeDefs) {
-      for (const sym of def.fallbackConstituents.slice(0, 10)) {
-        compositeStockSymbols.add(sym);
-      }
-    }
-
+    // 1. Fetch all direct index/ETF feeds (Active Broker FIRST, then Yahoo fallback) & composites in parallel
+    const defsToFetch = RRG_INDEX_DEFINITIONS.filter((d) => !series[d.id]);
     const fetchedStocks = new Map<string, OhlcBar[]>();
 
-    const allJobs: Array<() => Promise<void>> = [
-      ...directDefsToFetch.map((def) => async () => {
-        if (!def.yahooSymbol) return;
+    const indexJobs = defsToFetch.map((def) => async () => {
+      if (hasBroker) {
+        const brokerRes = await fetchBrokerBarsForSymbol(ctx, def.id, '1d');
+        if (brokerRes && brokerRes.candles.length >= 40) {
+          series[def.id] = brokerRes.candles;
+          liveCount++;
+          brokerLiveCount++;
+          return;
+        }
+      }
+      if (def.yahooSymbol) {
         const bars = await fetchYahooCandles(def.yahooSymbol, '2y', '1d');
         if (bars && bars.length >= 40) {
           series[def.id] = bars;
           liveCount++;
         }
-      }),
-      ...Array.from(compositeStockSymbols).map((sym) => async () => {
-        const bars = await fetchCachedStockDailyBars(sym);
-        if (bars && bars.length >= 40) {
-          fetchedStocks.set(sym, bars);
-        }
-      }),
-    ];
+      }
+    });
 
-    for (let i = 0; i < allJobs.length; i += 14) {
-      await Promise.allSettled(allJobs.slice(i, i + 14).map((fn) => fn()));
+    for (let i = 0; i < indexJobs.length; i += 10) {
+      await Promise.allSettled(indexJobs.slice(i, i + 10).map((fn) => fn()));
     }
 
-    // 2. Build live chain-compounded composites for COMMODITIES, CONSR_DURBL, MEDIA + any direct Yahoo symbol that failed
+    // 2. Build live chain-compounded composites for indices not mapped directly (e.g., COMMODITIES, DEFENCE, CAPITAL_MRKT, CHEMICALS)
     const missingDefs = RRG_INDEX_DEFINITIONS.filter((d) => !series[d.id]);
-    if (missingDefs.length > 0 && liveCount > 0) {
+    if (missingDefs.length > 0) {
       const extraSymbols = new Set<string>();
       for (const def of missingDefs) {
         for (const sym of def.fallbackConstituents.slice(0, 8)) {
-          if (!fetchedStocks.has(sym)) extraSymbols.add(sym);
+          extraSymbols.add(sym);
         }
       }
       if (extraSymbols.size > 0) {
         const extraArr = Array.from(extraSymbols);
-        for (let i = 0; i < extraArr.length; i += 14) {
+        for (let i = 0; i < extraArr.length; i += 10) {
           await Promise.allSettled(
-            extraArr.slice(i, i + 14).map(async (sym) => {
-              const bars = await fetchCachedStockDailyBars(sym);
+            extraArr.slice(i, i + 10).map(async (sym) => {
+              const bars = await fetchCachedStockDailyBars(sym, userId);
               if (bars && bars.length >= 40) {
                 fetchedStocks.set(sym, bars);
               }
@@ -597,6 +821,7 @@ async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsAp
         if (composite) {
           series[def.id] = composite;
           liveCount++;
+          if (hasBroker) brokerLiveCount++;
         }
       }
     }
@@ -620,34 +845,46 @@ async function fetchRrgSectorsSeries(forceRefresh = false): Promise<RrgSectorsAp
         ? niftyBars[niftyBars.length - 1].time
         : new Date().toISOString().slice(0, 10);
 
+    const payloadSource: MarketDataSource =
+      hasBroker && brokerLiveCount >= 10
+        ? ctx.feedSource
+        : liveCount >= 18
+          ? 'NSE_YAHOO_LIVE'
+          : 'CACHED_FALLBACK';
+
     const payload: RrgSectorsApiPayload = {
-      source: liveCount >= 18 ? 'NSE_YAHOO_LIVE' : 'CACHED_FALLBACK',
+      source: payloadSource,
       asOf: new Date().toISOString(),
       lastTradeDate,
       series,
       liveCount,
     };
 
-    cachedRrgSectors = {
+    cachedRrgSectorsMap.set(scopeKey, {
       expiresAt: Date.now() + (liveCount >= 18 ? 15 * 60_000 : 60_000),
       payload,
-    };
+    });
 
     return payload;
   })();
 
-  rrgSectorsInFlight = run;
+  rrgSectorsInFlightMap.set(scopeKey, run);
   try {
     return await run;
   } finally {
-    if (rrgSectorsInFlight === run) {
-      rrgSectorsInFlight = null;
+    if (rrgSectorsInFlightMap.get(scopeKey) === run) {
+      rrgSectorsInFlightMap.delete(scopeKey);
     }
   }
 }
 
-async function fetchRrgConstituents(indexId: RrgSectorId): Promise<RrgConstituentsApiPayload> {
-  const cached = cachedRrgConstituents.get(indexId);
+async function fetchRrgConstituents(
+  indexId: RrgSectorId,
+  userId?: string
+): Promise<RrgConstituentsApiPayload> {
+  const ctx = resolveActiveBrokerContext(userId);
+  const cacheKey = `${ctx.cacheScope}:${indexId}`;
+  const cached = cachedRrgConstituents.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.payload;
   }
@@ -660,7 +897,7 @@ async function fetchRrgConstituents(indexId: RrgSectorId): Promise<RrgConstituen
     const batch = symbols.slice(i, i + 8);
     const settled = await Promise.allSettled(
       batch.map(async (sym) => {
-        const bars = await fetchCachedStockDailyBars(sym);
+        const bars = await fetchCachedStockDailyBars(sym, userId);
         if (bars && bars.length >= 30) {
           const coreMeta = getInstrumentMeta(sym);
           const univMeta = nseUniverseSymbolMap.get(sym);
@@ -680,7 +917,7 @@ async function fetchRrgConstituents(indexId: RrgSectorId): Promise<RrgConstituen
     }
   }
 
-  // Fallback ONLY if live Yahoo fetch returned fewer than 3 constituents
+  // Fallback ONLY if live fetch returned fewer than 3 constituents
   if (constituents.length < 3) {
     for (const sym of symbols.slice(0, 8)) {
       if (constituents.some((c) => c.symbol === sym)) continue;
@@ -699,7 +936,7 @@ async function fetchRrgConstituents(indexId: RrgSectorId): Promise<RrgConstituen
     constituents,
   };
 
-  cachedRrgConstituents.set(indexId, {
+  cachedRrgConstituents.set(cacheKey, {
     expiresAt: Date.now() + 15 * 60_000,
     payload,
   });
@@ -767,62 +1004,162 @@ async function resolveAnyNseInstrument(rawSymbol: string): Promise<ResolvedNseIn
   };
 }
 
-async function buildMarketOverview(forceRefresh = false): Promise<MarketOverviewPayload> {
+async function buildMarketOverview(
+  forceRefresh = false,
+  userId?: string
+): Promise<MarketOverviewPayload> {
+  const ctx = resolveActiveBrokerContext(userId);
   const now = Date.now();
-  if (!forceRefresh && cachedOverview && cachedOverview.expiresAt > now) {
-    return cachedOverview.payload;
+  const cached = cachedOverviewMap.get(ctx.cacheScope);
+  if (!forceRefresh && cached && cached.expiresAt > now) {
+    return cached.payload;
   }
 
   const fallback = buildCompleteFallbackUniverse();
   const instruments: Record<string, OhlcBar[]> = { ...fallback.instruments };
   const sectorBenchmarks: Record<string, OhlcBar[]> = { ...fallback.sectorBenchmarks };
 
+  const hasBroker = Boolean(ctx.userRecord || ctx.fyersFallback);
   let liveCount = 0;
-
-  // Probe Nifty 50 first to check upstream reachability quickly without stalling
-  const niftyProbe = await fetchYahooCandles('^NSEI', '2y', '1d');
+  let brokerLiveCount = 0;
   let indiaVix = 13.84;
+  const quoteBySym = new Map<string, LiveQuoteTick>();
 
-  if (niftyProbe) {
-    instruments['NIFTY'] = niftyProbe;
-    liveCount++;
-
-    // Fetch remaining 50 F&O instruments in bounded batches of 10 to stay fast and avoid throttling
-    const remaining = NSE_FO_UNIVERSE.filter((m) => m.symbol !== 'NIFTY');
-    for (let i = 0; i < remaining.length; i += 10) {
-      const batch = remaining.slice(i, i + 10);
-      await Promise.allSettled(
-        batch.map(async (meta) => {
-          const bars = await fetchYahooCandles(meta.yahooSymbol, '2y', '1d');
-          if (bars) {
-            instruments[meta.symbol] = bars;
-            liveCount++;
-          }
-        })
-      );
+  // Step 1: If active broker is connected, fetch live broker quotes batch FIRST across ALL 51 F&O + VIX
+  if (hasBroker) {
+    const allSymbolsForQuote = Array.from(
+      new Set(['NIFTY', 'BANKNIFTY', 'INDIAVIX', ...NSE_FO_UNIVERSE.map((m) => m.symbol)])
+    );
+    const brokerQuotes = await fetchBrokerQuotesForSymbols(
+      ctx,
+      allSymbolsForQuote,
+      (sym) => getInstrumentMeta(sym)?.yahooSymbol ?? `${sym}.NS`
+    );
+    for (const q of brokerQuotes) {
+      quoteBySym.set(q.symbol, q);
+      latestQuotes.set(q.symbol, q);
+    }
+    const vixTick = quoteBySym.get('INDIAVIX');
+    if (vixTick && vixTick.price > 0) {
+      indiaVix = Number(vixTick.price.toFixed(2));
     }
 
-    const sectorJobs = Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
-      if (!ySym) return;
-      const bars = await fetchYahooCandles(ySym, '2y', '1d');
-      if (bars) {
-        sectorBenchmarks[sector] = bars;
-      }
-    });
+    // Probe Nifty 50 daily bars via active broker
+    const niftyBroker = await fetchBrokerBarsForSymbol(ctx, 'NIFTY', '1d');
+    if (niftyBroker && niftyBroker.candles.length >= 20) {
+      instruments['NIFTY'] = niftyBroker.candles;
+      liveCount++;
+      brokerLiveCount++;
 
-    const vixJob = fetchYahooCandles('^INDIAVIX', '1mo', '1d').then((vixBars) => {
-      if (vixBars && vixBars.length > 0) {
-        indiaVix = Number(vixBars[vixBars.length - 1].close.toFixed(2));
+      const remaining = NSE_FO_UNIVERSE.filter((m) => m.symbol !== 'NIFTY');
+      for (let i = 0; i < remaining.length; i += 10) {
+        const batch = remaining.slice(i, i + 10);
+        await Promise.allSettled(
+          batch.map(async (meta) => {
+            const res = await fetchBrokerBarsForSymbol(ctx, meta.symbol, '1d');
+            if (res && res.candles.length >= 20) {
+              instruments[meta.symbol] = res.candles;
+              liveCount++;
+              brokerLiveCount++;
+            }
+          })
+        );
       }
-    });
 
-    await Promise.allSettled([...sectorJobs, vixJob]);
+      // Sector benchmarks: try broker index history first, composite from live F&O constituent stocks, then Yahoo fallback
+      const sectorJobs = Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
+        const brokerIdxRes = ySym ? await fetchBrokerBarsForSymbol(ctx, ySym, '1d') : null;
+        if (brokerIdxRes && brokerIdxRes.candles.length >= 25) {
+          sectorBenchmarks[sector] = brokerIdxRes.candles;
+          return;
+        }
+        const constituentBars = NSE_FO_UNIVERSE.filter((m) => m.sector === sector)
+          .map((m) => instruments[m.symbol])
+          .filter((b): b is OhlcBar[] => Boolean(b && b.length >= 30));
+        const composite = buildCompositeBarsFromReturnChain(constituentBars, 2);
+        if (composite) {
+          sectorBenchmarks[sector] = composite;
+          return;
+        }
+        if (ySym) {
+          const yBars = await fetchYahooCandles(ySym, '2y', '1d');
+          if (yBars && yBars.length >= 25) {
+            sectorBenchmarks[sector] = yBars;
+          }
+        }
+      });
+
+      const vixJob =
+        vixTick && vixTick.price > 0
+          ? Promise.resolve()
+          : fetchBrokerBarsForSymbol(ctx, 'INDIAVIX', '1d').then((vixBars) => {
+              if (vixBars && vixBars.candles.length > 0) {
+                indiaVix = Number(vixBars.candles[vixBars.candles.length - 1].close.toFixed(2));
+              }
+            });
+
+      await Promise.allSettled([...sectorJobs, vixJob]);
+    }
+  }
+
+  // Step 2: Fallback to Yahoo Finance / Groww ONLY if broker was unavailable or returned < 8 live series
+  if (liveCount < 8) {
+    const niftyProbe = await fetchYahooCandles('^NSEI', '2y', '1d');
+    if (niftyProbe) {
+      instruments['NIFTY'] = niftyProbe;
+      liveCount++;
+
+      const remaining = NSE_FO_UNIVERSE.filter((m) => m.symbol !== 'NIFTY');
+      for (let i = 0; i < remaining.length; i += 10) {
+        const batch = remaining.slice(i, i + 10);
+        await Promise.allSettled(
+          batch.map(async (meta) => {
+            const bars = await fetchYahooCandles(meta.yahooSymbol, '2y', '1d');
+            if (bars) {
+              instruments[meta.symbol] = bars;
+              liveCount++;
+            }
+          })
+        );
+      }
+
+      const sectorJobs = Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
+        if (!ySym) return;
+        const bars = await fetchYahooCandles(ySym, '2y', '1d');
+        if (bars) {
+          sectorBenchmarks[sector] = bars;
+        }
+      });
+
+      const vixJob = fetchYahooCandles('^INDIAVIX', '1mo', '1d').then((vixBars) => {
+        if (vixBars && vixBars.length > 0) {
+          indiaVix = Number(vixBars[vixBars.length - 1].close.toFixed(2));
+        }
+      });
+
+      await Promise.allSettled([...sectorJobs, vixJob]);
+    }
+  }
+
+  // Step 3: Overlay latest live broker/stream quotes onto rightmost OHLC bars so daily candles & signals track live LTP
+  for (const sym of Object.keys(instruments)) {
+    const q = quoteBySym.get(sym) ?? latestQuotes.get(sym);
+    if (q && q.source !== 'SNAPSHOT') {
+      instruments[sym] = applyLiveTickToCandles(instruments[sym], q);
+    }
   }
 
   const niftyBars = instruments['NIFTY'];
   const bankNiftyBars = instruments['BANKNIFTY'];
 
-  const calcLastAndPct = (bars: OhlcBar[]) => {
+  const calcLastAndPct = (sym: string, bars: OhlcBar[]) => {
+    const q = quoteBySym.get(sym);
+    if (q && q.price > 0) {
+      return {
+        price: Number(q.price.toFixed(2)),
+        changePct: Number(q.changePct.toFixed(2)),
+      };
+    }
     const last = bars[bars.length - 1];
     const prev = bars[Math.max(0, bars.length - 2)];
     const pct = prev.close > 0 ? ((last.close - prev.close) / prev.close) * 100 : 0;
@@ -832,21 +1169,35 @@ async function buildMarketOverview(forceRefresh = false): Promise<MarketOverview
     };
   };
 
-  const niftyStat = calcLastAndPct(niftyBars);
-  const bankStat = calcLastAndPct(bankNiftyBars);
+  const niftyStat = calcLastAndPct('NIFTY', niftyBars);
+  const bankStat = calcLastAndPct('BANKNIFTY', bankNiftyBars);
 
   let advances = 0;
   let declines = 0;
   for (const meta of NSE_FO_UNIVERSE) {
     if (meta.sector === 'Index') continue;
+    const q = quoteBySym.get(meta.symbol);
+    if (q && q.price > 0) {
+      if (q.change >= 0) advances++;
+      else declines++;
+      continue;
+    }
     const bars = instruments[meta.symbol];
     if (!bars || bars.length < 2) continue;
     if (bars[bars.length - 1].close >= bars[bars.length - 2].close) advances++;
     else declines++;
   }
 
+  const source: MarketDataSource =
+    hasBroker && brokerLiveCount >= 8
+      ? ctx.feedSource
+      : liveCount >= 8
+        ? 'NSE_YAHOO_LIVE'
+        : 'CACHED_FALLBACK';
+
   const payload: MarketOverviewPayload = {
-    source: liveCount >= 8 ? 'NSE_YAHOO_LIVE' : 'CACHED_FALLBACK',
+    source,
+    activeBroker: isLiveMarketSource(source) ? ctx.activeBrokerLabel : 'Fallback',
     asOf: new Date().toISOString(),
     niftyPrice: niftyStat.price,
     niftyChangePct: niftyStat.changePct,
@@ -859,10 +1210,10 @@ async function buildMarketOverview(forceRefresh = false): Promise<MarketOverview
     sectorBenchmarks,
   };
 
-  cachedOverview = {
-    expiresAt: now + 60_000,
+  cachedOverviewMap.set(ctx.cacheScope, {
+    expiresAt: now + (isLiveMarketSource(source) ? 45_000 : 20_000),
     payload,
-  };
+  });
 
   return payload;
 }
@@ -1055,34 +1406,121 @@ async function startServer() {
     },
   });
   const clientFocusMap = new Map<WebSocket, string>();
+  const clientWatchMap = new Map<WebSocket, string[]>();
   const clientUserMap = new Map<WebSocket, MarketLabUser>();
+
+  const candleCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        symbol: string;
+        interval: string;
+        source: string;
+        candles: OhlcBar[];
+        meta?: {
+          name: string;
+          sector: SectorName;
+          lotSize: number;
+          strikeStep: number;
+          yahooSymbol: string;
+        };
+      };
+    }
+  >();
+
+  const portfolioCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      payload: {
+        source: MarketDataSource;
+        years: number;
+        instruments: Record<string, OhlcBar[]>;
+        sectorBenchmarks: Record<string, OhlcBar[]>;
+      };
+    }
+  >();
+
+  const clearAllMarketDataCaches = () => {
+    candleCache.clear();
+    cachedOverviewMap.clear();
+    cachedRrgSectorsMap.clear();
+    rrgSectorsInFlightMap.clear();
+    cachedRrgConstituents.clear();
+    rrgConstituentBarsCache.clear();
+    portfolioCache.clear();
+  };
 
   const resolveActiveBrokerForStreaming = (): {
     fyersAuth: FyersAuthCreds | null;
     userRecord: UserBrokerRecord | null;
+    fyersUserIds: string[];
   } => {
     const vault = getUserBrokerVault();
+    let firstFyers: { fyersAuth: FyersAuthCreds; userRecord: UserBrokerRecord } | null = null;
+    const fyersUserIds: string[] = [];
     let fallbackRecord: UserBrokerRecord | null = null;
+
     for (const user of clientUserMap.values()) {
       const rec = vault.getUserBroker(user.id);
-      if (rec && rec.accessToken && rec.autoConnect) {
-        if (rec.broker === 'FYERS') {
-          return {
+      if (!rec || !rec.accessToken || !rec.clientId) continue;
+      if (rec.broker === 'FYERS') {
+        if (!fyersUserIds.includes(user.id)) fyersUserIds.push(user.id);
+        if (!firstFyers) {
+          firstFyers = {
             fyersAuth: { clientId: rec.clientId, accessToken: rec.accessToken },
             userRecord: rec,
           };
         }
-        if (!fallbackRecord) fallbackRecord = rec;
+      } else if (!fallbackRecord) {
+        fallbackRecord = rec;
       }
     }
+
+    if (firstFyers) {
+      return {
+        fyersAuth: firstFyers.fyersAuth,
+        userRecord: firstFyers.userRecord,
+        fyersUserIds,
+      };
+    }
+
+    if (fallbackRecord) {
+      return { fyersAuth: null, userRecord: fallbackRecord, fyersUserIds: [] };
+    }
+
     const globalFyers = getFyersSession();
     if (globalFyers) {
       return {
         fyersAuth: { clientId: globalFyers.clientId, accessToken: globalFyers.accessToken },
-        userRecord: fallbackRecord,
+        userRecord: null,
+        fyersUserIds: [],
       };
     }
-    return { fyersAuth: null, userRecord: fallbackRecord };
+    return { fyersAuth: null, userRecord: null, fyersUserIds: [] };
+  };
+
+  const recordStreamingBrokerError = (userIds: string[], msg: string) => {
+    for (const uid of userIds) {
+      setBrokerRuntimeStatus(uid, { lastError: msg, lastErrorAt: Date.now() });
+    }
+  };
+
+  const recordStreamingBrokerSuccess = (
+    userIds: string[],
+    source: MarketDataSource,
+    liveSymbolsCount?: number
+  ) => {
+    const nowMs = Date.now();
+    for (const uid of userIds) {
+      clearBrokerRuntimeError(uid);
+      setBrokerRuntimeStatus(uid, {
+        lastLiveAt: nowMs,
+        lastFeedSource: source,
+        ...(typeof liveSymbolsCount === 'number' ? { liveSymbolsCount } : {}),
+      });
+    }
   };
 
   let upstreamWs: WebSocket | null = null;
@@ -1092,6 +1530,7 @@ async function startServer() {
   let activeQuoteTimer: NodeJS.Timeout | null = null;
   let activeQuoteInFlight = false;
   let rotationCursor = 0;
+  let lastStreamTelemetryMs = 0;
 
   const broadcastMessage = (msg: StreamServerMessage) => {
     if (wss.clients.size === 0) return;
@@ -1122,9 +1561,30 @@ async function startServer() {
       } else {
         latestQuotes.set(tick.symbol, tick);
       }
+      const nowMs = Date.now();
+      if (nowMs - lastStreamTelemetryMs > 5000) {
+        lastStreamTelemetryMs = nowMs;
+        const { fyersUserIds } = resolveActiveBrokerForStreaming();
+        if (fyersUserIds.length > 0) {
+          recordStreamingBrokerSuccess(fyersUserIds, 'NSE_FYERS_LIVE');
+        }
+      }
     },
     getExisting: (sym) => latestQuotes.get(sym),
     yahooLookup: (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`,
+    seriesLookup: lookupSymbolSeries,
+    onConnect: () => {
+      const { fyersUserIds } = resolveActiveBrokerForStreaming();
+      if (fyersUserIds.length > 0) {
+        recordStreamingBrokerSuccess(fyersUserIds, 'NSE_FYERS_LIVE');
+      }
+    },
+    onError: (msg) => {
+      const { fyersUserIds } = resolveActiveBrokerForStreaming();
+      if (fyersUserIds.length > 0) {
+        recordStreamingBrokerError(fyersUserIds, msg);
+      }
+    },
   });
 
   const closeUpstreamStream = () => {
@@ -1172,7 +1632,20 @@ async function startServer() {
         const symbol = yahooToSymbol.get(decoded.id);
         if (!symbol) return;
 
+        // When an active broker live tick updated this symbol in the last 3s, don't overwrite with Yahoo
         const existing = latestQuotes.get(symbol);
+        if (
+          existing &&
+          (existing.source === 'FYERS_WS_1S' ||
+            existing.source === 'FYERS_REST_QUOTE' ||
+            existing.source === 'UPSTOX_REST_QUOTE' ||
+            existing.source === 'ANGEL_REST_QUOTE' ||
+            existing.source === 'DHAN_REST_QUOTE') &&
+          Date.now() - existing.timestampMs < 3500
+        ) {
+          return;
+        }
+
         const price = decoded.price;
         const prevClose =
           decoded.previousClose && decoded.previousClose > 0
@@ -1240,35 +1713,56 @@ async function startServer() {
       for (const focus of clientFocusMap.values()) {
         if (focus) targetSymbols.add(focus);
       }
+      const watchedSymbols: string[] = [];
+      const watchedSeen = new Set<string>();
+      for (const list of clientWatchMap.values()) {
+        for (const sym of list) {
+          if (!watchedSeen.has(sym)) {
+            watchedSeen.add(sym);
+            watchedSymbols.push(sym);
+          }
+        }
+      }
 
-      const { fyersAuth, userRecord } = resolveActiveBrokerForStreaming();
+      const allCoreAndFocus = Array.from(
+        new Set([...Array.from(targetSymbols), ...FO_ROTATION_SYMBOLS, ...watchedSymbols])
+      ).slice(0, 180);
+      const { fyersAuth, userRecord, fyersUserIds } = resolveActiveBrokerForStreaming();
 
-      // If any connected user has Fyers API v3 saved (or server Fyers session is active), use 1s DataSocket + batch quotes
+      // If any connected user has Fyers API v3 saved (or server Fyers session is active), use 1s DataSocket + chunked batch quotes across ALL symbols
       if (fyersAuth) {
-        fyersStream.ensureConnected(
-          [
-            'NIFTY',
-            'BANKNIFTY',
-            'INDIAVIX',
-            ...Array.from(targetSymbols),
-            ...FO_ROTATION_SYMBOLS,
-          ],
-          fyersAuth
+        fyersStream.ensureConnected(allCoreAndFocus, fyersAuth);
+        fyersStream.syncWatchedSymbols(
+          [...Array.from(targetSymbols), ...FO_ROTATION_SYMBOLS],
+          watchedSymbols
         );
 
-        // Supplement DataSocket with a fast 50-symbol Fyers REST quote batch when socket is connecting or idle
-        const lastWsTick = fyersStream.getLastTickAt() ?? 0;
-        if (!fyersStream.isConnected() || Date.now() - lastWsTick > 2500) {
-          const batchList = Array.from(
-            new Set([...Array.from(targetSymbols), ...FO_ROTATION_SYMBOLS])
-          ).slice(0, 50);
+        const nowMs = Date.now();
+        const staleSymbols = allCoreAndFocus.filter((sym) => {
+          const existing = latestQuotes.get(sym);
+          const staleWindow = watchedSeen.has(sym) ? 950 : 2500;
+          return (
+            !existing ||
+            existing.source === 'SNAPSHOT' ||
+            existing.source !== 'FYERS_WS_1S' ||
+            nowMs - existing.timestampMs > staleWindow
+          );
+        });
+
+        if (!fyersStream.isConnected() || staleSymbols.length > 0) {
+          const batchList = staleSymbols.length > 0 ? staleSymbols : allCoreAndFocus;
           const fyersTicks = await fetchFyersQuotesBatch(
             batchList,
             (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`,
-            fyersAuth
+            fyersAuth,
+            {
+              seriesLookup: lookupSymbolSeries,
+              onError: (msg) => recordStreamingBrokerError(fyersUserIds, msg),
+            }
           );
-          if (fyersTicks.length > 0 && wss.clients.size > 0) {
-            emitTicks(fyersTicks);
+          if (fyersTicks.length > 0) {
+            recordStreamingBrokerSuccess(fyersUserIds, 'NSE_FYERS_LIVE', fyersTicks.length);
+            if (wss.clients.size > 0) emitTicks(fyersTicks);
             return;
           }
         } else {
@@ -1277,19 +1771,42 @@ async function startServer() {
       } else if (userRecord && userRecord.accessToken) {
         const brokerTicks = await fetchUserBrokerQuotesBatch(
           userRecord,
-          Array.from(targetSymbols),
-          (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`
+          allCoreAndFocus,
+          (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`,
+          {
+            seriesLookup: lookupSymbolSeries,
+            isinLookup: lookupSymbolIsin,
+            onError: (msg) =>
+              setBrokerRuntimeStatus(userRecord.userId, {
+                lastError: msg,
+                lastErrorAt: Date.now(),
+              }),
+          }
         );
-        if (brokerTicks.length > 0 && wss.clients.size > 0) {
-          emitTicks(brokerTicks);
+        if (brokerTicks.length > 0) {
+          clearBrokerRuntimeError(userRecord.userId);
+          setBrokerRuntimeStatus(userRecord.userId, {
+            lastLiveAt: Date.now(),
+            lastFeedSource: getFeedSourceForBroker(userRecord.broker),
+            liveSymbolsCount: brokerTicks.length,
+          });
+          if (wss.clients.size > 0) emitTicks(brokerTicks);
+          return;
         }
       }
 
-      // Rotate 4 additional F&O stocks each cycle so the full NSE universe stays fresh
+      // Rotate additional F&O + watched All-NSE stocks each cycle on free fallback
       for (let i = 0; i < 4; i++) {
         const sym = FO_ROTATION_SYMBOLS[rotationCursor % FO_ROTATION_SYMBOLS.length];
-        rotationCursor = (rotationCursor + 1) % FO_ROTATION_SYMBOLS.length;
         if (sym) targetSymbols.add(sym);
+        if (watchedSymbols.length > 0) {
+          const wSym = watchedSymbols[rotationCursor % watchedSymbols.length];
+          if (wSym) {
+            targetSymbols.add(wSym);
+            if (!symbolToYahoo.has(wSym)) symbolToYahoo.set(wSym, `${wSym}.NS`);
+          }
+        }
+        rotationCursor = (rotationCursor + 1) % Math.max(1, FO_ROTATION_SYMBOLS.length);
       }
 
       const settled = await Promise.allSettled(
@@ -1383,7 +1900,7 @@ async function startServer() {
     };
 
     if (latestQuotes.size === 0) {
-      void buildMarketOverview(false)
+      void buildMarketOverview(false, wsUser?.id)
         .then((overview) => {
           seedQuotesFromOverview(overview);
           sendSnapshot();
@@ -1403,7 +1920,20 @@ async function startServer() {
           typeof parsed.focusSymbol === 'string'
         ) {
           const sym = parsed.focusSymbol.toUpperCase().trim();
-          void resolveAnyNseInstrument(sym).then((resolved) => {
+          const rawWatch = Array.isArray(parsed.watchSymbols) ? parsed.watchSymbols : [];
+          const cleanWatch = Array.from(
+            new Set(
+              rawWatch
+                .filter((s): s is string => typeof s === 'string')
+                .map((s) => s.toUpperCase().trim())
+                .filter((s) => isValidNseSymbolFormat(s))
+            )
+          ).slice(0, 50);
+          if (Array.isArray(parsed.watchSymbols)) {
+            clientWatchMap.set(client, cleanWatch);
+          }
+
+          void resolveAnyNseInstrument(sym).then(async (resolved) => {
             if (!resolved) return;
             clientFocusMap.set(client, resolved.symbol);
             if (!symbolToYahoo.has(resolved.symbol)) {
@@ -1414,28 +1944,30 @@ async function startServer() {
               }
             }
             const clientUser = clientUserMap.get(client);
-            const userBroker = clientUser
-              ? getUserBrokerVault().getUserBroker(clientUser.id)
-              : null;
-            const fyersAuth =
-              userBroker?.broker === 'FYERS' && userBroker.accessToken
-                ? { clientId: userBroker.clientId, accessToken: userBroker.accessToken }
-                : getFyersSession();
-
-            if (fyersAuth) {
-              fyersStream.subscribeSymbols([resolved.symbol]);
-              void fetchFyersQuotesBatch(
-                [resolved.symbol],
-                (s) => symbolToYahoo.get(s) ?? `${s}.NS`,
-                fyersAuth
-              ).then((ticks) => {
-                if (ticks.length > 0 && wss.clients.size > 0) emitTicks(ticks);
-              });
-            } else {
-              void fetchYahooLiveQuote(resolved.symbol, resolved.yahooSymbol).then((tick) => {
-                if (tick && wss.clients.size > 0) emitTicks([tick]);
-              });
+            const ctx = resolveActiveBrokerContext(clientUser?.id);
+            const batchForSubscribe = Array.from(new Set([resolved.symbol, ...cleanWatch]));
+            if (ctx.userRecord || ctx.fyersFallback) {
+              if (
+                (ctx.userRecord?.broker === 'FYERS' && ctx.userRecord.accessToken) ||
+                ctx.fyersFallback
+              ) {
+                fyersStream.syncWatchedSymbols(
+                  [resolved.symbol, ...FO_ROTATION_SYMBOLS],
+                  cleanWatch
+                );
+              }
+              const ticks = await fetchBrokerQuotesForSymbols(
+                ctx,
+                batchForSubscribe,
+                (s) => symbolToYahoo.get(s) ?? `${s}.NS`
+              );
+              if (ticks.length > 0) {
+                if (wss.clients.size > 0) emitTicks(ticks);
+                return;
+              }
             }
+            const yahooTick = await fetchYahooLiveQuote(resolved.symbol, resolved.yahooSymbol);
+            if (yahooTick && wss.clients.size > 0) emitTicks([yahooTick]);
           });
         }
       } catch {
@@ -1445,6 +1977,7 @@ async function startServer() {
 
     const handleDisconnect = () => {
       clientFocusMap.delete(client);
+      clientWatchMap.delete(client);
       clientUserMap.delete(client);
       stopStreamingIfIdle();
     };
@@ -1576,8 +2109,15 @@ async function startServer() {
         }
       }
 
-      candleCache.clear();
-      cachedOverview = null;
+      if (stateCheck.userId) {
+        resetBrokerRuntimeStatus(stateCheck.userId);
+        setBrokerRuntimeStatus(stateCheck.userId, {
+          lastLiveAt: Date.now(),
+          lastFeedSource: getFeedSourceForBroker(provider),
+        });
+      }
+      clearAllMarketDataCaches();
+      fyersStream.disconnect();
       if (wss.clients.size > 0) {
         ensureStreamingActive();
       }
@@ -1714,6 +2254,7 @@ async function startServer() {
       feedMode = 'FYERS_1S';
     }
 
+    const runtime = getBrokerRuntimeStatus(user.id);
     return {
       ...summary,
       userId: user.id,
@@ -1723,6 +2264,12 @@ async function startServer() {
       subscribedCount: fyersStream.getSubscribedCount(),
       lastTickAt: fyersStream.getLastTickAt(),
       feedMode,
+      lastBrokerError: runtime.lastError,
+      lastBrokerErrorAt: runtime.lastErrorAt,
+      lastLiveQuoteAt: runtime.lastLiveAt ?? fyersStream.getLastTickAt(),
+      activeFeedSource:
+        runtime.lastFeedSource ??
+        (connected ? getFeedSourceForBroker(record?.broker ?? 'FYERS') : 'NSE_YAHOO_LIVE'),
       redirectUri: getFyersRedirectUri(),
       serverFyersFallbackAvailable: Boolean(serverCreds),
       serverFyersClientIdHint: serverCreds
@@ -1789,6 +2336,7 @@ async function startServer() {
       note: 'Broker details encrypted and saved to your account.',
     };
 
+    resetBrokerRuntimeStatus(user.id);
     if (saved.accessToken && verifyToken) {
       const check = await verifyBrokerAccessToken({
         broker: saved.broker,
@@ -1797,6 +2345,18 @@ async function startServer() {
         accessToken: saved.accessToken,
       });
       verification = { verified: check.verified, note: check.note };
+      if (check.verified) {
+        clearBrokerRuntimeError(user.id);
+        setBrokerRuntimeStatus(user.id, {
+          lastLiveAt: Date.now(),
+          lastFeedSource: getFeedSourceForBroker(saved.broker),
+        });
+      } else if (check.note && !/unreachable|network/i.test(check.note)) {
+        setBrokerRuntimeStatus(user.id, {
+          lastError: check.note,
+          lastErrorAt: Date.now(),
+        });
+      }
       if (check.profileName || check.fyId) {
         vault.updateUserToken(user.id, {
           accessToken: saved.accessToken,
@@ -1806,8 +2366,8 @@ async function startServer() {
       }
     }
 
-    candleCache.clear();
-    cachedOverview = null;
+    clearAllMarketDataCaches();
+    fyersStream.disconnect();
     if (wss.clients.size > 0) {
       ensureStreamingActive();
     }
@@ -1896,12 +2456,11 @@ async function startServer() {
     } else {
       clearFyersSession();
     }
-    candleCache.clear();
-    cachedOverview = null;
+    resetBrokerRuntimeStatus(user.id);
+    clearAllMarketDataCaches();
+    fyersStream.disconnect();
     if (wss.clients.size > 0) {
       ensureStreamingActive();
-    } else {
-      fyersStream.disconnect();
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
@@ -1915,12 +2474,11 @@ async function startServer() {
     }
     const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
     getUserBrokerVault().deleteUserBroker(user.id);
-    candleCache.clear();
-    cachedOverview = null;
+    resetBrokerRuntimeStatus(user.id);
+    clearAllMarketDataCaches();
+    fyersStream.disconnect();
     if (wss.clients.size > 0) {
       ensureStreamingActive();
-    } else {
-      fyersStream.disconnect();
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
@@ -2002,9 +2560,12 @@ async function startServer() {
     } else {
       clearFyersSession();
     }
+    resetBrokerRuntimeStatus(user.id);
     fyersStream.disconnect();
-    candleCache.clear();
-    cachedOverview = null;
+    clearAllMarketDataCaches();
+    if (wss.clients.size > 0) {
+      ensureStreamingActive();
+    }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ ok: true });
   });
@@ -2012,8 +2573,9 @@ async function startServer() {
   // Live NSE Market Overview (51 F&O instruments + sectoral indices)
   app.get('/api/market/overview', async (req, res) => {
     try {
+      const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
       const force = req.query.refresh === '1';
-      const data = await buildMarketOverview(force);
+      const data = await buildMarketOverview(force, reqUser?.id);
       seedQuotesFromOverview(data);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
@@ -2022,23 +2584,169 @@ async function startServer() {
     }
   });
 
-  // Live Full NSE Universe (2,700+ Listed Equities, ETFs & Official Latest Bhavcopy Snapshot)
+  // Live Full NSE Universe (3,487+ Listed Equities, ETFs & Official Latest Bhavcopy + Active Broker Live Quotes Overlay)
   app.get('/api/market/nse-universe', async (req, res) => {
     try {
+      const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
       const force = req.query.refresh === '1';
-      const data = await fetchNseFullUniverse(force);
+      const base = await fetchNseFullUniverse(force);
+      const ctx = resolveActiveBrokerContext(reqUser?.id);
+      const activeBroker = ctx.userRecord?.broker ?? (ctx.fyersFallback ? 'FYERS' : undefined);
+
+      const overlayQuotes = new Map<string, LiveQuoteTick>();
+      for (const [sym, tick] of latestQuotes.entries()) {
+        if (tick.price > 0) overlayQuotes.set(sym, tick);
+      }
+
+      if (ctx.userRecord || ctx.fyersFallback) {
+        const topLiquidSymbols = base.securities
+          .filter((s) => s.securityType !== 'INDEX')
+          .slice(0, 150)
+          .map((s) => s.symbol);
+        const foEquitySymbols = NSE_FO_UNIVERSE.filter((m) => m.sector !== 'Index').map((m) => m.symbol);
+        const quoteTargets = Array.from(new Set([...foEquitySymbols, ...topLiquidSymbols])).slice(0, 150);
+
+        const brokerQuotes = await fetchBrokerQuotesForSymbols(
+          ctx,
+          quoteTargets,
+          (sym) => getInstrumentMeta(sym)?.yahooSymbol ?? `${sym}.NS`
+        );
+        for (const q of brokerQuotes) {
+          overlayQuotes.set(q.symbol, q);
+          latestQuotes.set(q.symbol, q);
+        }
+      }
+
+      let advances = 0;
+      let declines = 0;
+      let unchanged = 0;
+      let pricedCount = 0;
+      let liveQuoteCount = 0;
+      const securities = base.securities.map((sec) => {
+        const q = overlayQuotes.get(sec.symbol);
+        if (q && q.price > 0 && q.source !== 'SNAPSHOT') {
+          liveQuoteCount++;
+        }
+        const updated =
+          q && q.price > 0
+            ? {
+                ...sec,
+                ltp: q.price,
+                prevClose: q.prevClose > 0 ? q.prevClose : sec.prevClose,
+                change: q.change,
+                changePct: q.changePct,
+                high: q.dayHigh && q.dayHigh > 0 ? q.dayHigh : sec.high,
+                low: q.dayLow && q.dayLow > 0 ? q.dayLow : sec.low,
+                volume: q.dayVolume && q.dayVolume > 0 ? q.dayVolume : sec.volume,
+              }
+            : sec;
+        if (updated.ltp !== null && updated.ltp > 0) pricedCount++;
+        if (updated.changePct !== null) {
+          if (updated.changePct > 0.01) advances++;
+          else if (updated.changePct < -0.01) declines++;
+          else unchanged++;
+        }
+        return updated;
+      });
+
       res.setHeader('Cache-Control', 'no-store');
-      res.json(data);
+      res.json({
+        ...base,
+        activeBroker,
+        liveFeedSource: ctx.feedSource,
+        liveQuoteCount,
+        pricedCount,
+        advances,
+        declines,
+        unchanged,
+        securities,
+      });
     } catch {
       res.status(500).json({ error: 'Unable to load full NSE securities directory.' });
+    }
+  });
+
+  // On-demand live broker quotes for any visible page / searched subset (up to 50 NSE symbols)
+  app.post('/api/market/nse-quotes', async (req, res) => {
+    try {
+      const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+      const rawSymbols: unknown[] = Array.isArray(req.body?.symbols) ? req.body.symbols : [];
+      const symbols: string[] = Array.from(
+        new Set(
+          rawSymbols
+            .filter((s: unknown): s is string => typeof s === 'string')
+            .map((s: string) => s.toUpperCase().trim())
+            .filter((s: string) => isValidNseSymbolFormat(s))
+        )
+      ).slice(0, 50);
+
+      if (symbols.length === 0) {
+        res.status(400).json({ error: 'Provide between 1 and 50 valid NSE symbols.' });
+        return;
+      }
+
+      if (nseUniverseSymbolMap.size === 0) {
+        await fetchNseFullUniverse(false);
+      }
+
+      const ctx = resolveActiveBrokerContext(reqUser?.id);
+      const activeBroker = ctx.userRecord?.broker ?? (ctx.fyersFallback ? 'FYERS' : undefined);
+
+      if (ctx.userRecord || ctx.fyersFallback) {
+        const brokerQuotes = await fetchBrokerQuotesForSymbols(
+          ctx,
+          symbols,
+          (sym) => getInstrumentMeta(sym)?.yahooSymbol ?? `${sym}.NS`
+        );
+        for (const q of brokerQuotes) {
+          latestQuotes.set(q.symbol, q);
+        }
+        if (
+          (ctx.userRecord?.broker === 'FYERS' && ctx.userRecord.accessToken) ||
+          ctx.fyersFallback
+        ) {
+          fyersStream.subscribeSymbols(symbols);
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          source: ctx.feedSource,
+          activeBroker,
+          quotes: brokerQuotes,
+        });
+        return;
+      }
+
+      // Free market fallback when no broker API is active on this account (up to 20 symbols per batch)
+      const fallbackTargets = symbols.slice(0, 20);
+      const settled = await Promise.allSettled(
+        fallbackTargets.map((sym) =>
+          fetchYahooLiveQuote(sym, getInstrumentMeta(sym)?.yahooSymbol ?? `${sym}.NS`)
+        )
+      );
+      const quotes: LiveQuoteTick[] = [];
+      for (const r of settled) {
+        if (r.status === 'fulfilled' && r.value) {
+          latestQuotes.set(r.value.symbol, r.value);
+          quotes.push(r.value);
+        }
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        source: 'NSE_YAHOO_LIVE',
+        activeBroker: undefined,
+        quotes,
+      });
+    } catch {
+      res.status(500).json({ error: 'Unable to fetch live NSE batch quotes.' });
     }
   });
 
   // StockMojo 24-Sector + NIFTY Benchmark Live RRG Daily Series
   app.get('/api/market/rrg-sectors', async (req, res) => {
     try {
+      const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
       const force = req.query.refresh === '1';
-      const data = await fetchRrgSectorsSeries(force);
+      const data = await fetchRrgSectorsSeries(force, reqUser?.id);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
     } catch {
@@ -2054,7 +2762,8 @@ async function startServer() {
       return;
     }
     try {
-      const data = await fetchRrgConstituents(rawId as RrgSectorId);
+      const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+      const data = await fetchRrgConstituents(rawId as RrgSectorId, reqUser?.id);
       res.setHeader('Cache-Control', 'no-store');
       res.json(data);
     } catch {
@@ -2062,27 +2771,7 @@ async function startServer() {
     }
   });
 
-  // Individual NSE instrument candles endpoint supporting ALL 2,700+ verified NSE securities across 1wk, 1d, 60m, 30m, 15m
-  const candleCache = new Map<
-    string,
-    {
-      expiresAt: number;
-      payload: {
-        symbol: string;
-        interval: string;
-        source: string;
-        candles: OhlcBar[];
-        meta?: {
-          name: string;
-          sector: SectorName;
-          lotSize: number;
-          strikeStep: number;
-          yahooSymbol: string;
-        };
-      };
-    }
-  >();
-
+  // Individual NSE instrument candles endpoint supporting ALL 3,487+ verified NSE securities across 1wk, 1d, 60m, 30m, 15m
   app.get('/api/market/candles', async (req, res) => {
     const symbol = typeof req.query.symbol === 'string' ? req.query.symbol.toUpperCase().trim() : '';
     const interval = typeof req.query.interval === 'string' ? req.query.interval.trim() : '1d';
@@ -2099,10 +2788,8 @@ async function startServer() {
     }
 
     const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
-    const hasUserBroker = Boolean(
-      reqUser && getUserBrokerVault().getUserBroker(reqUser.id)?.accessToken
-    );
-    const cacheKey = `${hasUserBroker && reqUser ? reqUser.id : 'shared'}:${meta.symbol}:${interval}`;
+    const ctx = resolveActiveBrokerContext(reqUser?.id);
+    const cacheKey = `${ctx.cacheScope}:${meta.symbol}:${interval}`;
     const cached = candleCache.get(cacheKey);
     const force = req.query.refresh === '1';
     if (!force && cached && cached.expiresAt > Date.now()) {
@@ -2142,7 +2829,7 @@ async function startServer() {
       meta.basePrice,
       meta.sector,
       220,
-      interval as '1wk' | '1d' | '60m' | '30m' | '15m'
+      interval as '1wk' | '1d' | '60m' | '30m' | '15m' | '5m' | '1m'
     );
     const payload = {
       symbol: meta.symbol,
@@ -2201,10 +2888,8 @@ async function startServer() {
     }> = [];
 
     const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
-    const hasUserBroker = Boolean(
-      reqUser && getUserBrokerVault().getUserBroker(reqUser.id)?.accessToken
-    );
-    const cachePrefix = hasUserBroker && reqUser ? reqUser.id : 'shared';
+    const ctx = resolveActiveBrokerContext(reqUser?.id);
+    const cachePrefix = ctx.cacheScope;
 
     for (let i = 0; i < uniqueSymbols.length; i += 8) {
       const slice = uniqueSymbols.slice(i, i + 8);
@@ -2267,37 +2952,30 @@ async function startServer() {
   });
 
   // Multi-year Portfolio Backtest History (up to 5 years daily bars for top liquid NSE F&O universe + Nifty + sectors)
-  const portfolioCache = new Map<
-    number,
-    {
-      expiresAt: number;
-      payload: {
-        source: 'NSE_YAHOO_LIVE' | 'CACHED_FALLBACK';
-        years: number;
-        instruments: Record<string, OhlcBar[]>;
-        sectorBenchmarks: Record<string, OhlcBar[]>;
-      };
-    }
-  >();
-
   app.get('/api/market/portfolio-history', async (req, res) => {
+    const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+    const ctx = resolveActiveBrokerContext(reqUser?.id);
     const rawYears = Number(req.query.years ?? 3);
     const years = [1, 2, 3, 5].includes(rawYears) ? rawYears : 3;
+    const force = req.query.refresh === '1';
 
-    const cached = portfolioCache.get(years);
-    if (cached && cached.expiresAt > Date.now()) {
+    const portfolioKey = `${ctx.cacheScope}:${years}`;
+    const cached = portfolioCache.get(portfolioKey);
+    if (!force && cached && cached.expiresAt > Date.now()) {
       res.json(cached.payload);
       return;
     }
 
     const range = `${years}y`;
     const fallbackBarsCount = Math.min(1260, years * 252 + 60);
-    // Select Nifty 50 + top 24 liquid NSE F&O stocks spanning every sector for fast multi-year fetch
+    // Select Nifty 50 + top 25 liquid NSE F&O stocks spanning every sector for fast multi-year fetch
     const portfolioUniverse = NSE_FO_UNIVERSE.slice(0, 26);
 
     const instruments: Record<string, OhlcBar[]> = {};
     const sectorBenchmarks: Record<string, OhlcBar[]> = {};
     let liveCount = 0;
+    let brokerLiveCount = 0;
+    const hasBroker = Boolean(ctx.userRecord || ctx.fyersFallback);
 
     // Populate deterministic multi-year fallback baseline first
     for (const meta of portfolioUniverse) {
@@ -2319,47 +2997,104 @@ async function startServer() {
       );
     }
 
-    // Fetch real multi-year daily history from Yahoo Finance in fast batches of 9
-    const niftyMulti = await fetchYahooCandles('^NSEI', range, '1d');
-    if (niftyMulti && niftyMulti.length >= 120) {
-      instruments['NIFTY'] = niftyMulti;
-      liveCount++;
+    if (hasBroker) {
+      const niftyBroker = await fetchBrokerBarsForSymbol(ctx, 'NIFTY', '1d', years);
+      if (niftyBroker && niftyBroker.candles.length >= 120) {
+        instruments['NIFTY'] = niftyBroker.candles;
+        liveCount++;
+        brokerLiveCount++;
 
-      const rest = portfolioUniverse.filter((m) => m.symbol !== 'NIFTY');
-      for (let i = 0; i < rest.length; i += 9) {
-        const batch = rest.slice(i, i + 9);
+        const rest = portfolioUniverse.filter((m) => m.symbol !== 'NIFTY');
+        for (let i = 0; i < rest.length; i += 8) {
+          const batch = rest.slice(i, i + 8);
+          await Promise.allSettled(
+            batch.map(async (meta) => {
+              const resBars = await fetchBrokerBarsForSymbol(ctx, meta.symbol, '1d', years);
+              if (resBars && resBars.candles.length >= 120) {
+                instruments[meta.symbol] = resBars.candles;
+                liveCount++;
+                brokerLiveCount++;
+              }
+            })
+          );
+        }
+
         await Promise.allSettled(
-          batch.map(async (meta) => {
-            const bars = await fetchYahooCandles(meta.yahooSymbol, range, '1d');
-            if (bars && bars.length >= 120) {
-              instruments[meta.symbol] = bars;
-              liveCount++;
+          Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
+            const brokerIdxRes = ySym ? await fetchBrokerBarsForSymbol(ctx, ySym, '1d', years) : null;
+            if (brokerIdxRes && brokerIdxRes.candles.length >= 120) {
+              sectorBenchmarks[sector] = brokerIdxRes.candles;
+              return;
+            }
+            const constituentBars = portfolioUniverse
+              .filter((m) => m.sector === sector)
+              .map((m) => instruments[m.symbol])
+              .filter((b): b is OhlcBar[] => Boolean(b && b.length >= 60));
+            const composite = buildCompositeBarsFromReturnChain(constituentBars, years);
+            if (composite) {
+              sectorBenchmarks[sector] = composite;
+              return;
+            }
+            if (ySym) {
+              const yBars = await fetchYahooCandles(ySym, range, '1d');
+              if (yBars && yBars.length >= 120) {
+                sectorBenchmarks[sector] = yBars;
+              }
             }
           })
         );
       }
-
-      await Promise.allSettled(
-        Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
-          if (!ySym) return;
-          const bars = await fetchYahooCandles(ySym, range, '1d');
-          if (bars && bars.length >= 120) {
-            sectorBenchmarks[sector] = bars;
-          }
-        })
-      );
     }
 
+    // Fallback to Yahoo Finance ONLY if active broker unavailable or returned < 8 live series
+    if (liveCount < 8) {
+      const niftyMulti = await fetchYahooCandles('^NSEI', range, '1d');
+      if (niftyMulti && niftyMulti.length >= 120) {
+        instruments['NIFTY'] = niftyMulti;
+        liveCount++;
+
+        const rest = portfolioUniverse.filter((m) => m.symbol !== 'NIFTY');
+        for (let i = 0; i < rest.length; i += 9) {
+          const batch = rest.slice(i, i + 9);
+          await Promise.allSettled(
+            batch.map(async (meta) => {
+              const bars = await fetchYahooCandles(meta.yahooSymbol, range, '1d');
+              if (bars && bars.length >= 120) {
+                instruments[meta.symbol] = bars;
+                liveCount++;
+              }
+            })
+          );
+        }
+
+        await Promise.allSettled(
+          Object.entries(SECTOR_BENCHMARK_SYMBOLS).map(async ([sector, ySym]) => {
+            if (!ySym) return;
+            const bars = await fetchYahooCandles(ySym, range, '1d');
+            if (bars && bars.length >= 120) {
+              sectorBenchmarks[sector] = bars;
+            }
+          })
+        );
+      }
+    }
+
+    const source: MarketDataSource =
+      hasBroker && brokerLiveCount >= 8
+        ? ctx.feedSource
+        : liveCount >= 8
+          ? 'NSE_YAHOO_LIVE'
+          : 'CACHED_FALLBACK';
+
     const payload = {
-      source: (liveCount >= 8 ? 'NSE_YAHOO_LIVE' : 'CACHED_FALLBACK') as
-        | 'NSE_YAHOO_LIVE'
-        | 'CACHED_FALLBACK',
+      source,
       years,
       instruments,
       sectorBenchmarks,
     };
 
-    portfolioCache.set(years, { expiresAt: Date.now() + 300_000, payload });
+    portfolioCache.set(portfolioKey, { expiresAt: Date.now() + 300_000, payload });
+    res.setHeader('Cache-Control', 'no-store');
     res.json(payload);
   });
 

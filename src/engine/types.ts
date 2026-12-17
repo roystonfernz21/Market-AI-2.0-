@@ -249,7 +249,7 @@ export interface TradeSignal {
   divergences: RsiDivergence[];
 }
 
-export type TimeframeKey = '1W' | '1D' | '1H' | '30M' | '15M';
+export type TimeframeKey = '1W' | '1D' | '1H' | '30M' | '15M' | '5M' | '1M';
 
 export type TradeMode = 'STOCK' | 'OPTION';
 
@@ -390,8 +390,22 @@ export interface ExecutionLogEntry {
   metadata: Record<string, string | number | boolean>;
 }
 
+export type MarketDataSource =
+  | 'NSE_FYERS_LIVE'
+  | 'NSE_UPSTOX_LIVE'
+  | 'NSE_ANGEL_LIVE'
+  | 'NSE_DHAN_LIVE'
+  | 'NSE_YAHOO_LIVE'
+  | 'NSE_GROWW_LIVE'
+  | 'CACHED_FALLBACK';
+
+export function isLiveMarketSource(source: string | null | undefined): boolean {
+  return Boolean(source && source !== 'CACHED_FALLBACK');
+}
+
 export interface MarketOverviewPayload {
-  source: 'NSE_YAHOO_LIVE' | 'CACHED_FALLBACK';
+  source: MarketDataSource;
+  activeBroker?: string;
   asOf: string;
   niftyPrice: number;
   niftyChangePct: number;

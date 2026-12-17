@@ -1126,3 +1126,177 @@ export function resolveStructuralLevels(params: {
     hourlyLevelsApplied,
   };
 }
+
+export function calculateSMA(values: number[], period: number): (number | null)[] {
+  const result: (number | null)[] = new Array(values.length).fill(null);
+  if (period <= 0 || values.length < period) return result;
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i];
+    if (i >= period) sum -= values[i - period];
+    if (i >= period - 1) result[i] = round2(sum / period);
+  }
+  return result;
+}
+
+export interface BollingerBandsResult {
+  basis: (number | null)[];
+  upper: (number | null)[];
+  lower: (number | null)[];
+}
+
+export function calculateBollingerBands(
+  closes: number[],
+  period = 20,
+  mult = 2
+): BollingerBandsResult {
+  const n = closes.length;
+  const basis = calculateSMA(closes, period);
+  const upper: (number | null)[] = new Array(n).fill(null);
+  const lower: (number | null)[] = new Array(n).fill(null);
+  if (period <= 0 || n < period) return { basis, upper, lower };
+
+  for (let i = period - 1; i < n; i++) {
+    const mean = basis[i] ?? 0;
+    let sq = 0;
+    for (let j = i - period + 1; j <= i; j++) {
+      const diff = closes[j] - mean;
+      sq += diff * diff;
+    }
+    const sd = Math.sqrt(sq / period);
+    upper[i] = round2(mean + mult * sd);
+    lower[i] = round2(mean - mult * sd);
+  }
+  return { basis, upper, lower };
+}
+
+export function calculateVWAP(candles: OhlcBar[]): (number | null)[] {
+  const result: (number | null)[] = new Array(candles.length).fill(null);
+  if (candles.length === 0) return result;
+  let cumPV = 0;
+  let cumV = 0;
+  let currentSession = '';
+
+  for (let i = 0; i < candles.length; i++) {
+    const c = candles[i];
+    const dayKey = c.time.slice(0, 10);
+    // Reset session VWAP per trading day for intraday bars
+    if (c.time.length > 10 && dayKey !== currentSession) {
+      cumPV = 0;
+      cumV = 0;
+      currentSession = dayKey;
+    }
+    const typical = (c.high + c.low + c.close) / 3;
+    const vol = Math.max(1, c.volume);
+    cumPV += typical * vol;
+    cumV += vol;
+    result[i] = round2(cumPV / Math.max(1, cumV));
+  }
+  return result;
+}
+
+export interface SupertrendResult {
+  line: (number | null)[];
+  direction: Array<1 | -1 | 0>;
+}
+
+export function calculateSupertrend(
+  candles: OhlcBar[],
+  period = 10,
+  multiplier = 3
+): SupertrendResult {
+  const n = candles.length;
+  const line: (number | null)[] = new Array(n).fill(null);
+  const direction: Array<1 | -1 | 0> = new Array(n).fill(0);
+  if (n < period + 2) return { line, direction };
+
+  const atrSeries = calculateATR(candles, period);
+  const finalUpper: number[] = new Array(n).fill(0);
+  const finalLower: number[] = new Array(n).fill(0);
+  const st: number[] = new Array(n).fill(0);
+  const dir: Array<1 | -1> = new Array(n).fill(1);
+
+  for (let i = 0; i < n; i++) {
+    const c = candles[i];
+    const atr = atrSeries[i];
+    if (atr === null) continue;
+    const hl2 = (c.high + c.low) / 2;
+    const basicUpper = hl2 + multiplier * atr;
+    const basicLower = hl2 - multiplier * atr;
+
+    if (i === 0 || atrSeries[i - 1] === null) {
+      finalUpper[i] = basicUpper;
+      finalLower[i] = basicLower;
+      dir[i] = c.close >= hl2 ? 1 : -1;
+      st[i] = dir[i] === 1 ? finalLower[i] : finalUpper[i];
+    } else {
+      const prevClose = candles[i - 1].close;
+      finalUpper[i] =
+        basicUpper < finalUpper[i - 1] || prevClose > finalUpper[i - 1]
+          ? basicUpper
+          : finalUpper[i - 1];
+      finalLower[i] =
+        basicLower > finalLower[i - 1] || prevClose < finalLower[i - 1]
+          ? basicLower
+          : finalLower[i - 1];
+
+      if (dir[i - 1] === 1) {
+        dir[i] = c.close < finalLower[i] ? -1 : 1;
+      } else {
+        dir[i] = c.close > finalUpper[i] ? 1 : -1;
+      }
+      st[i] = dir[i] === 1 ? finalLower[i] : finalUpper[i];
+    }
+
+    line[i] = round2(st[i]);
+    direction[i] = dir[i];
+  }
+
+  return { line, direction };
+}
+
+export interface MacdResult {
+  macd: (number | null)[];
+  signal: (number | null)[];
+  histogram: (number | null)[];
+}
+
+export function calculateMACD(
+  closes: number[],
+  fastPeriod = 12,
+  slowPeriod = 26,
+  signalPeriod = 9
+): MacdResult {
+  const n = closes.length;
+  const macd: (number | null)[] = new Array(n).fill(null);
+  const signal: (number | null)[] = new Array(n).fill(null);
+  const histogram: (number | null)[] = new Array(n).fill(null);
+  if (n < slowPeriod + signalPeriod) return { macd, signal, histogram };
+
+  const fast = calculateEMA(closes, fastPeriod);
+  const slow = calculateEMA(closes, slowPeriod);
+  const validMacdValues: number[] = [];
+  const validIndices: number[] = [];
+
+  for (let i = 0; i < n; i++) {
+    if (fast[i] !== null && slow[i] !== null) {
+      const val = round2(fast[i]! - slow[i]!);
+      macd[i] = val;
+      validMacdValues.push(val);
+      validIndices.push(i);
+    }
+  }
+
+  const sig = calculateEMA(validMacdValues, signalPeriod);
+  for (let k = 0; k < validIndices.length; k++) {
+    const idx = validIndices[k];
+    const s = sig[k];
+    if (s !== null && macd[idx] !== null) {
+      signal[idx] = s;
+      histogram[idx] = round2(macd[idx]! - s);
+    }
+  }
+
+  return { macd, signal, histogram };
+}
+

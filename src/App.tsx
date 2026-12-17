@@ -76,6 +76,7 @@ import { DEFAULT_TRADING_AI_MODULES } from './engine/tradingAiModules';
 import {
   ExecutionLogEntry,
   InstrumentMeta,
+  MarketDataSource,
   MarketOverviewPayload,
   OhlcBar,
   PaperPosition,
@@ -85,12 +86,14 @@ import {
   TimeframeKey,
   TradeMode,
   TradeSignal,
+  isLiveMarketSource,
 } from './engine/types';
 import {
   NseFullUniversePayload,
   NseUniverseSecurity,
   assembleNseFullUniverse,
   filterAndSortNseUniverse,
+  mergeLiveQuotesIntoUniverse,
 } from './engine/nseFullUniverse';
 import { RrgSectorsApiPayload } from './engine/stockMojoRrg';
 import { TechnicalChartPanel } from './components/TechnicalChartPanel';
@@ -185,6 +188,8 @@ const CHART_INTERVAL_MAP: Record<TimeframeKey, string> = {
   '1H': '60m',
   '30M': '30m',
   '15M': '15m',
+  '5M': '5m',
+  '1M': '1m',
 };
 
 export default function App() {
@@ -218,6 +223,8 @@ export default function App() {
   const hydratedSavedCustomRef = useRef(false);
   const [liveQuotes, setLiveQuotes] = useState<Record<string, LiveQuoteTick>>({});
   const [brokerStatus, setBrokerStatus] = useState<UserBrokerConfigPayload | null>(null);
+  const [brokerSyncVersion, setBrokerSyncVersion] = useState(0);
+  const [dismissedBrokerErrAt, setDismissedBrokerErrAt] = useState<number>(0);
   const [lastTickMs, setLastTickMs] = useState<number | null>(null);
   const [streamPaused, setStreamPaused] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -442,8 +449,8 @@ export default function App() {
           'INFO',
           'DATA_FEED',
           'NSE_ALL',
-          payload.source === 'NSE_YAHOO_LIVE'
-            ? 'Synced live NSE F&O daily candles and sectoral indices.'
+          isLiveMarketSource(payload.source)
+            ? `Synced live NSE F&O daily candles and sectoral indices (${payload.activeBroker ?? payload.source}).`
             : 'Loaded local NSE fallback dataset (upstream live feed throttled).',
           {
             source: payload.source,
@@ -549,6 +556,109 @@ export default function App() {
     },
     [fetchBundledNseDirectory]
   );
+
+  const [syncingUniverseQuotes, setSyncingUniverseQuotes] = useState(false);
+  const universeWatchSymbolsRef = useRef<string[]>([]);
+  const lastUniverseQuotesKeyRef = useRef<string>('');
+  const universeQuotesTimerRef = useRef<number | null>(null);
+
+  const syncVisibleUniverseQuotes = useCallback(
+    async (symbols: string[], force = false) => {
+      const clean = Array.from(
+        new Set(symbols.map((s) => s.toUpperCase().trim()).filter(Boolean))
+      ).slice(0, 50);
+      if (clean.length === 0) return;
+
+      universeWatchSymbolsRef.current = clean;
+      const key = `${brokerSyncVersion}:${clean.join(',')}`;
+      if (!force && lastUniverseQuotesKeyRef.current === key) return;
+      lastUniverseQuotesKeyRef.current = key;
+
+      const ws = wsRef.current;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        const subMsg: StreamClientMessage = {
+          type: 'stream:subscribe',
+          focusSymbol: selectedSymbolRef.current,
+          watchSymbols: clean,
+        };
+        ws.send(JSON.stringify(subMsg));
+      }
+
+      setSyncingUniverseQuotes(true);
+      try {
+        const res = await apiFetch(apiUrl('/api/market/nse-quotes'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ symbols: clean }),
+        });
+        const ct = res.headers.get('content-type') ?? '';
+        if (res.ok && ct.includes('application/json')) {
+          const payload = (await res.json()) as {
+            source?: MarketDataSource;
+            activeBroker?: string;
+            quotes?: LiveQuoteTick[];
+          };
+          if (Array.isArray(payload.quotes) && payload.quotes.length > 0) {
+            setLiveQuotes((prev) => mergeTickBatch(prev, payload.quotes!));
+          }
+        }
+      } catch {
+        // Non-fatal: table retains previous quotes or WebSocket ticks
+      } finally {
+        setSyncingUniverseQuotes(false);
+      }
+    },
+    [brokerSyncVersion]
+  );
+
+  const handleVisibleUniverseSymbolsChange = useCallback(
+    (symbols: string[]) => {
+      universeWatchSymbolsRef.current = symbols.slice(0, 50);
+      if (universeQuotesTimerRef.current !== null) {
+        window.clearTimeout(universeQuotesTimerRef.current);
+      }
+      universeQuotesTimerRef.current = window.setTimeout(() => {
+        universeQuotesTimerRef.current = null;
+        void syncVisibleUniverseQuotes(universeWatchSymbolsRef.current, false);
+      }, 220);
+    },
+    [syncVisibleUniverseQuotes]
+  );
+
+  useEffect(() => {
+    if (brokerSyncVersion === 0) return;
+    if (universeWatchSymbolsRef.current.length > 0) {
+      void syncVisibleUniverseQuotes(universeWatchSymbolsRef.current, true);
+    }
+  }, [brokerSyncVersion, syncVisibleUniverseQuotes]);
+
+  const liveQuotesRef = useRef<Record<string, LiveQuoteTick>>({});
+  liveQuotesRef.current = liveQuotes;
+  const universePollInFlightRef = useRef(false);
+
+  // 1-second safety refresh when viewing Market Desk -> All NSE so table prices always tick live every 1s
+  useEffect(() => {
+    if (activeTab !== 'desk' || deskSubTab !== 'universe' || streamPaused) return;
+    const timer = window.setInterval(() => {
+      if (universePollInFlightRef.current) return;
+      const syms = universeWatchSymbolsRef.current;
+      if (syms.length === 0) return;
+
+      const now = Date.now();
+      const quotesMap = liveQuotesRef.current;
+      const hasFreshWsTick = syms.some((s) => {
+        const q = quotesMap[s];
+        return q && q.source !== 'SNAPSHOT' && now - q.timestampMs <= 1400;
+      });
+      if (hasFreshWsTick) return;
+
+      universePollInFlightRef.current = true;
+      void syncVisibleUniverseQuotes(syms, true).finally(() => {
+        universePollInFlightRef.current = false;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, deskSubTab, streamPaused, syncVisibleUniverseQuotes]);
 
   const loadRrgSectors = useCallback(async (forceRefresh = false) => {
     setLoadingRrgSectors(true);
@@ -664,6 +774,8 @@ export default function App() {
         } | null = null;
         let usedBhavcopyFallback = false;
 
+        let sourceFromApi: MarketDataSource = 'NSE_YAHOO_LIVE';
+
         try {
           const res = await apiFetch(
             apiUrl(`/api/market/candles?symbol=${encodeURIComponent(sym)}&interval=1d`)
@@ -672,6 +784,7 @@ export default function App() {
           if (res.ok && contentType.includes('application/json')) {
             const data = (await res.json()) as {
               symbol: string;
+              source?: MarketDataSource;
               candles?: OhlcBar[];
               meta?: {
                 name: string;
@@ -684,6 +797,7 @@ export default function App() {
             if (Array.isArray(data.candles) && data.candles.length >= 30) {
               candles = data.candles;
               metaFromApi = data.meta ?? null;
+              if (data.source) sourceFromApi = data.source;
             }
           }
         } catch {
@@ -726,13 +840,13 @@ export default function App() {
           'DATA_FEED',
           sym,
           usedBhavcopyFallback
-            ? `Loaded ${sym} (${sec.name}) anchored to official NSE Bhavcopy OHLCV (live Yahoo candles activate automatically after backend redeploy).`
-            : `Loaded live 2Y NSE daily candles for ${sym} (${sec.name}) across all tools.`,
+            ? `Loaded ${sym} (${sec.name}) anchored to official NSE Bhavcopy OHLCV.`
+            : `Loaded live 2Y NSE daily candles for ${sym} (${sec.name}) via ${sourceFromApi}.`,
           {
             bars: candles.length,
             ltp: latestClose,
             sector: meta.sector,
-            source: usedBhavcopyFallback ? 'NSE_BHAVCOPY_ANCHORED' : 'NSE_YAHOO_LIVE',
+            source: usedBhavcopyFallback ? 'NSE_BHAVCOPY_ANCHORED' : sourceFromApi,
           }
         );
       } finally {
@@ -770,24 +884,38 @@ export default function App() {
           });
           const ct = res.headers.get('content-type') ?? '';
           if (res.ok && ct.includes('application/json')) {
-            const payload = (await res.json()) as {
-              results?: Record<
-                string,
-                {
-                  candles: OhlcBar[];
-                  meta?: {
-                    name: string;
-                    sector: SectorName;
-                    lotSize: number;
-                    strikeStep: number;
-                    yahooSymbol: string;
-                  };
-                }
-              >;
+            type BatchCandleEntry = {
+              symbol?: string;
+              source?: string;
+              candles: OhlcBar[];
+              meta?: {
+                name: string;
+                sector: SectorName;
+                lotSize: number;
+                strikeStep: number;
+                yahooSymbol: string;
+              };
             };
-            if (payload.results && Object.keys(payload.results).length > 0) {
-              usedBatchApi = true;
+            const payload = (await res.json()) as {
+              items?: BatchCandleEntry[];
+              results?: Record<string, BatchCandleEntry>;
+            };
+
+            const normalizedEntries: Array<{ sym: string; entry: BatchCandleEntry }> = [];
+            if (Array.isArray(payload.items) && payload.items.length > 0) {
+              for (const item of payload.items) {
+                const sym = item.symbol?.toUpperCase().trim();
+                if (sym) normalizedEntries.push({ sym, entry: item });
+              }
+            } else if (payload.results && Object.keys(payload.results).length > 0) {
               for (const [sym, entry] of Object.entries(payload.results)) {
+                normalizedEntries.push({ sym: sym.toUpperCase().trim(), entry });
+              }
+            }
+
+            if (normalizedEntries.length > 0) {
+              usedBatchApi = true;
+              for (const { sym, entry } of normalizedEntries) {
                 if (!Array.isArray(entry.candles) || entry.candles.length < 30) continue;
                 const sec = secBySym.get(sym);
                 const latestClose = entry.candles[entry.candles.length - 1].close;
@@ -1055,6 +1183,7 @@ export default function App() {
           const subMsg: StreamClientMessage = {
             type: 'stream:subscribe',
             focusSymbol: selectedSymbolRef.current,
+            watchSymbols: universeWatchSymbolsRef.current,
           };
           ws.send(JSON.stringify(subMsg));
         });
@@ -1117,15 +1246,16 @@ export default function App() {
         wsRef.current = null;
       }
     };
-  }, [streamPaused]);
+  }, [streamPaused, brokerSyncVersion]);
 
-  // Prioritize the currently inspected NSE symbol on the server WebSocket feed
+  // Prioritize the currently inspected NSE symbol & visible All-NSE page on the server WebSocket feed
   useEffect(() => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       const subMsg: StreamClientMessage = {
         type: 'stream:subscribe',
         focusSymbol: selectedSymbol,
+        watchSymbols: universeWatchSymbolsRef.current,
       };
       ws.send(JSON.stringify(subMsg));
     }
@@ -1138,60 +1268,16 @@ export default function App() {
     [marketData?.instruments]
   );
 
-  // Merge live WebSocket quotes & loaded Yahoo candle closes into the 3,487 NSE directory so every tool stays in sync
+  // Merge live WebSocket/broker quotes & loaded candle closes into the 3,487 NSE directory so breadth & prices stay live
   const linkedNseUniverse = useMemo<NseFullUniversePayload | null>(() => {
     if (!fullNseUniverse) return null;
-    const instruments = marketData?.instruments;
-    const hasQuotes = Object.keys(liveQuotes).length > 0;
-    if (!instruments && !hasQuotes) return fullNseUniverse;
-
-    let changed = false;
-    const mergedSecurities = fullNseUniverse.securities.map((sec) => {
-      const tick = liveQuotes[sec.symbol];
-      if (tick && Number.isFinite(tick.price) && tick.price > 0) {
-        changed = true;
-        return {
-          ...sec,
-          ltp: tick.price,
-          change: Number((tick.price - tick.prevClose).toFixed(2)),
-          changePct: tick.changePct,
-          prevClose: tick.prevClose > 0 ? tick.prevClose : sec.prevClose,
-          high: tick.dayHigh && tick.dayHigh > 0 ? tick.dayHigh : sec.high,
-          low: tick.dayLow && tick.dayLow > 0 ? tick.dayLow : sec.low,
-          volume: tick.dayVolume && tick.dayVolume > 0 ? tick.dayVolume : sec.volume,
-        };
-      }
-      const bars = instruments?.[sec.symbol];
-      if (bars && bars.length >= 2) {
-        const last = bars[bars.length - 1];
-        const prev = bars[bars.length - 2];
-        if (last.close > 0) {
-          const chg = Number((last.close - prev.close).toFixed(2));
-          const chgPct =
-            prev.close > 0 ? Number((((last.close - prev.close) / prev.close) * 100).toFixed(2)) : 0;
-          changed = true;
-          return {
-            ...sec,
-            ltp: last.close,
-            prevClose: prev.close,
-            open: last.open,
-            high: last.high,
-            low: last.low,
-            change: chg,
-            changePct: chgPct,
-            volume: last.volume > 0 ? last.volume : sec.volume,
-          };
-        }
-      }
-      return sec;
+    return mergeLiveQuotesIntoUniverse(fullNseUniverse, liveQuotes, marketData?.instruments, {
+      activeBroker: brokerStatus?.broker ?? marketData?.activeBroker ?? fullNseUniverse.activeBroker,
+      liveFeedSource:
+        (brokerStatus?.activeFeedSource as MarketDataSource | undefined) ??
+        fullNseUniverse.liveFeedSource,
     });
-
-    if (!changed) return fullNseUniverse;
-    return {
-      ...fullNseUniverse,
-      securities: mergedSecurities,
-    };
-  }, [fullNseUniverse, marketData?.instruments, liveQuotes]);
+  }, [fullNseUniverse, marketData?.instruments, marketData?.activeBroker, liveQuotes, brokerStatus]);
 
   // Derive Sector Rotation + Base Multi-Factor Trade Signals whenever market data refreshes
   const { sectorMetrics, baseSignals } = useMemo(() => {
@@ -1200,13 +1286,13 @@ export default function App() {
     }
 
     const allActiveMetas: InstrumentMeta[] = [...NSE_FO_UNIVERSE, ...dynamicMetasList];
-    const niftyBars = marketData.instruments['NIFTY'] ?? [];
+    const niftyBars = marketData.instruments?.['NIFTY'] ?? [];
     const sectorList: SectorRotationMetric[] = [];
     const sectorMap = new Map<SectorName, SectorRotationMetric>();
 
     const sectors = Object.keys(SECTOR_BENCHMARK_SYMBOLS) as SectorName[];
     for (const sector of sectors) {
-      const benchBars = marketData.sectorBenchmarks[sector];
+      const benchBars = marketData.sectorBenchmarks?.[sector];
       const benchSymbol = SECTOR_BENCHMARK_SYMBOLS[sector] ?? '^NSEI';
       const constituents = allActiveMetas.filter((m) => m.sector === sector);
 
@@ -1214,7 +1300,7 @@ export default function App() {
       let leader = constituents[0]?.symbol ?? 'NIFTY';
       let bestPct = -Infinity;
       for (const c of constituents) {
-        const bars = marketData.instruments[c.symbol];
+        const bars = marketData.instruments?.[c.symbol];
         if (bars && bars.length >= 2) {
           const pct =
             ((bars[bars.length - 1].close - bars[bars.length - 2].close) /
@@ -1269,7 +1355,7 @@ export default function App() {
           : undefined,
       asOf: marketData?.asOf ?? new Date().toISOString(),
       dataFeedMode: (
-        marketData?.source === 'CACHED_FALLBACK'
+        !isLiveMarketSource(marketData?.source)
           ? 'CACHED_FALLBACK'
           : lastTickMs !== null && !streamPaused
             ? 'LIVE_REALTIME'
@@ -1373,7 +1459,7 @@ export default function App() {
       {
         id: 'ws-universe',
         label: `All NSE Directory (${fullNseUniverse ? fullNseUniverse.totalCount.toLocaleString('en-IN') : '2,700+'})`,
-        subtitle: 'Search & load any NSE equity or ETF with official Bhavcopy & live Yahoo charts',
+        subtitle: 'Search & stream any NSE equity or ETF via your connected broker API & official Bhavcopy',
         run: () => {
           setActiveTab('desk');
           setDeskSubTab('universe');
@@ -1534,7 +1620,8 @@ export default function App() {
     let active = true;
     setActiveHourlyCandles(null);
 
-    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m`),
+    const refreshParam = brokerSyncVersion > 0 ? '&refresh=1' : '';
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=60m${refreshParam}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('1H fetch failed'))))
@@ -1551,7 +1638,7 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [baseActiveSignal?.symbol]);
+  }, [baseActiveSignal?.symbol, brokerSyncVersion]);
 
   // Fetch fresh internet news sentiment for Overall Nifty 50 + currently selected NSE stock
   useEffect(() => {
@@ -1606,7 +1693,8 @@ export default function App() {
     let active = true;
     setLoadingChartTf(true);
 
-    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}`),
+    const refreshParam = brokerSyncVersion > 0 ? '&refresh=1' : '';
+    apiFetch(apiUrl(`/api/market/candles?symbol=${encodeURIComponent(baseActiveSignal.symbol)}&interval=${CHART_INTERVAL_MAP[chartTimeframe]}${refreshParam}`),
       { signal: controller.signal }
     )
       .then((res) => (res.ok ? res.json() : Promise.reject(new Error('Candle fetch failed'))))
@@ -1626,7 +1714,7 @@ export default function App() {
       active = false;
       controller.abort();
     };
-  }, [baseActiveSignal?.symbol, chartTimeframe, activeHourlyCandles]);
+  }, [baseActiveSignal?.symbol, chartTimeframe, activeHourlyCandles, brokerSyncVersion]);
 
   const handleExportCsv = () => {
     if (signals.length === 0) return;
@@ -2121,7 +2209,7 @@ export default function App() {
                       : brokerStatus.broker === 'DHAN'
                         ? 'DhanHQ Live'
                         : 'Fyers 1s Live'
-                  : marketData?.source === 'NSE_YAHOO_LIVE'
+                  : isLiveMarketSource(marketData?.source)
                     ? 'Live NSE Feed'
                     : 'NSE Cached Feed'}{' '}
                 · {NSE_FO_UNIVERSE.length + dynamicMetasList.length} Active
@@ -2448,7 +2536,45 @@ export default function App() {
               userId={user?.id ?? 'trader'}
               onStatusChange={setBrokerStatus}
               onConnectedRefresh={() => {
+                setBrokerSyncVersion((v) => v + 1);
                 void loadMarketData(true);
+                void loadFullNseUniverse(true);
+                void loadRrgSectors(true);
+                const customSyms = Object.keys(dynamicInstrumentsRef.current).slice(0, 25);
+                if (customSyms.length > 0) {
+                  void apiFetch(apiUrl('/api/market/candles-batch'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ symbols: customSyms, interval: '1d' }),
+                  })
+                    .then((res) => (res.ok ? res.json() : null))
+                    .then((payload) => {
+                      if (!Array.isArray(payload?.items)) return;
+                      const updates: Array<{ symbol: string; candles: OhlcBar[]; meta: InstrumentMeta }> = [];
+                      for (const item of payload.items) {
+                        if (!item?.symbol || !Array.isArray(item.candles) || item.candles.length < 30) continue;
+                        const existingMeta = dynamicMetaMap[item.symbol];
+                        updates.push({
+                          symbol: item.symbol,
+                          candles: item.candles,
+                          meta: existingMeta ?? {
+                            symbol: item.symbol,
+                            yahooSymbol: item.meta?.yahooSymbol ?? `${item.symbol}.NS`,
+                            name: item.meta?.name ?? item.symbol,
+                            sector: item.meta?.sector ?? 'Index',
+                            lotSize: item.meta?.lotSize ?? 1,
+                            strikeStep: item.meta?.strikeStep ?? 10,
+                            weightInPortfolio: 5,
+                            basePrice: item.candles[item.candles.length - 1].close,
+                          },
+                        });
+                      }
+                      if (updates.length > 0) registerLoadedCandlesIntoWorkspace(updates);
+                    })
+                    .catch(() => {
+                      // Ignore background re-hydration error
+                    });
+                }
               }}
             />
             <PWAInstallButton />
@@ -2566,7 +2692,7 @@ export default function App() {
                 <span className="font-sans text-[11px] text-[#94A3B8]">NEWS</span>
                 <span
                   className={
-                    !newsData
+                    !newsData?.nifty
                       ? 'text-[#94A3B8]'
                       : newsData.nifty.verdict === 'POSITIVE'
                         ? 'text-[#22C55E]'
@@ -2577,7 +2703,7 @@ export default function App() {
                 >
                   {loadingNews && !newsData
                     ? 'Syncing...'
-                    : newsData
+                    : newsData?.nifty
                       ? `${newsData.nifty.verdict} (${newsData.nifty.score >= 0 ? '+' : ''}${newsData.nifty.score})`
                       : 'NEUTRAL'}
                 </span>
@@ -2610,6 +2736,27 @@ export default function App() {
 
         {/* Main Workspace Viewport */}
         <main className="flex-1 p-4 sm:p-5 pb-24 lg:pb-6 space-y-5 max-w-[1600px] w-full mx-auto">
+          {brokerStatus?.connected &&
+            brokerStatus.lastBrokerError &&
+            (brokerStatus.lastBrokerErrorAt ?? 1) > dismissedBrokerErrAt && (
+              <div
+                role="alert"
+                className="p-3.5 bg-[#F59E0B]/15 border border-[#F59E0B]/50 rounded-lg flex items-center justify-between gap-4 text-xs sm:text-sm text-[#FDE68A]"
+              >
+                <span>
+                  Broker Live Feed Alert ({brokerStatus.broker ?? 'Broker'}): {brokerStatus.lastBrokerError} Open Broker Setup to refresh your daily token.
+                </span>
+                <button
+                  type="button"
+                  aria-label="Dismiss broker alert"
+                  onClick={() => setDismissedBrokerErrAt(brokerStatus.lastBrokerErrorAt ?? Date.now())}
+                  className="p-1.5 text-[#FDE68A] hover:text-white rounded-md shrink-0"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -2769,9 +2916,20 @@ export default function App() {
                       batchLoading={batchLoadingNse}
                       loadedSymbols={loadedSymbolsSet}
                       liveQuotes={liveQuotes}
+                      brokerStatus={brokerStatus}
+                      syncingQuotes={syncingUniverseQuotes}
+                      streamPaused={streamPaused}
+                      lastTickMs={lastTickMs}
+                      onToggleStreamPaused={() => setStreamPaused((p) => !p)}
                       signals={signals}
-                      onRefreshUniverse={() => void loadFullNseUniverse(true)}
+                      onRefreshUniverse={() => {
+                        void loadFullNseUniverse(true);
+                        if (universeWatchSymbolsRef.current.length > 0) {
+                          void syncVisibleUniverseQuotes(universeWatchSymbolsRef.current, true);
+                        }
+                      }}
                       onBatchLoadSecurities={(secs) => void batchLoadNseSecurities(secs)}
+                      onVisibleSymbolsChange={handleVisibleUniverseSymbolsChange}
                       onOpenSecurity={(sec, destination) => void openAnyNseSecurity(sec, destination)}
                     />
                   ) : deskSubTab === 'chart' ? (
@@ -2977,6 +3135,7 @@ export default function App() {
                   liveQuotes={liveQuotes}
                   loadingSymbol={loadingDynamicSymbol}
                   onLoadNseSecurity={(sec) => openAnyNseSecurity(sec, 'stay')}
+                  brokerSyncVersion={brokerSyncVersion}
                   onLogBacktest={(sym, ret, trades, sharpe) =>
                     appendLog(
                       'INFO',

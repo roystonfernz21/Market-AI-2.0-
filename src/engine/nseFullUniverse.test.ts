@@ -14,6 +14,7 @@ import {
   NseFullUniversePayload,
   NseUniverseSecurity,
   filterAndSortNseUniverse,
+  mergeLiveQuotesIntoUniverse,
 } from './nseFullUniverse';
 import {
   DEFAULT_ALPHA_SCANNER_CONFIG,
@@ -284,3 +285,114 @@ test('buildBhavcopyAnchoredSeries anchors final bars to official NSE Bhavcopy OH
     assert.ok(bars[i].low <= Math.min(bars[i].open, bars[i].close));
   }
 });
+
+test('mergeLiveQuotesIntoUniverse overlays broker ticks, updates breadth/liveQuoteCount, and is idempotent', () => {
+  const baseUniverse: NseFullUniversePayload = {
+    source: 'NSE_ARCHIVES_LIVE',
+    fetchedAt: '2026-12-16T09:15:00.000Z',
+    bhavcopyDate: '16-Dec-2026',
+    totalCount: 2,
+    equityCount: 2,
+    etfCount: 0,
+    pricedCount: 2,
+    advances: 1,
+    declines: 1,
+    unchanged: 0,
+    industries: ['FMCG', 'IT'],
+    securities: [
+      {
+        symbol: 'PATANJALI',
+        yahooSymbol: 'PATANJALI.NS',
+        name: 'Patanjali Foods Ltd',
+        series: 'EQ',
+        securityType: 'EQ',
+        isin: 'INE619A01035',
+        listingDate: '01-JAN-2002',
+        marketLot: 1,
+        faceValue: 2,
+        sector: 'FMCG',
+        industry: 'FMCG',
+        isFoCore: false,
+        ltp: 1800,
+        prevClose: 1820,
+        open: 1815,
+        high: 1825,
+        low: 1795,
+        change: -20,
+        changePct: -1.1,
+        volume: 500_000,
+        turnoverLakhs: 9000,
+        trades: 12000,
+        deliveryQty: 300_000,
+        deliveryPct: 60,
+        tradeDate: '16-Dec-2026',
+      },
+      {
+        symbol: 'TCS',
+        yahooSymbol: 'TCS.NS',
+        name: 'Tata Consultancy Services',
+        series: 'EQ',
+        securityType: 'EQ',
+        isin: 'INE467B01029',
+        listingDate: '25-AUG-2004',
+        marketLot: 1,
+        faceValue: 1,
+        sector: 'IT',
+        industry: 'IT',
+        isFoCore: true,
+        ltp: 4100,
+        prevClose: 4050,
+        open: 4060,
+        high: 4110,
+        low: 4055,
+        change: 50,
+        changePct: 1.23,
+        volume: 1_200_000,
+        turnoverLakhs: 49200,
+        trades: 45000,
+        deliveryQty: 700_000,
+        deliveryPct: 58.3,
+        tradeDate: '16-Dec-2026',
+      },
+    ],
+  };
+
+  const liveQuotes = {
+    PATANJALI: {
+      symbol: 'PATANJALI',
+      yahooSymbol: 'PATANJALI.NS',
+      price: 1850,
+      prevClose: 1820,
+      change: 30,
+      changePct: 1.65,
+      dayHigh: 1855,
+      dayLow: 1795,
+      dayVolume: 820_000,
+      timestampMs: 1_750_000_000_000,
+      source: 'FYERS_WS_1S' as const,
+    },
+  };
+
+  const merged = mergeLiveQuotesIntoUniverse(baseUniverse, liveQuotes, undefined, {
+    activeBroker: 'FYERS',
+    liveFeedSource: 'NSE_FYERS_LIVE',
+  });
+
+  assert.equal(merged.activeBroker, 'FYERS');
+  assert.equal(merged.liveFeedSource, 'NSE_FYERS_LIVE');
+  assert.equal(merged.liveQuoteCount, 1);
+  assert.equal(merged.advances, 2);
+  assert.equal(merged.declines, 0);
+  assert.equal(merged.securities[0].ltp, 1850);
+  assert.equal(merged.securities[0].change, 30);
+  assert.equal(merged.securities[0].changePct, 1.65);
+  assert.equal(merged.securities[0].volume, 820_000);
+
+  // Calling again with identical quotes/meta preserves exact reference
+  const second = mergeLiveQuotesIntoUniverse(merged, liveQuotes, undefined, {
+    activeBroker: 'FYERS',
+    liveFeedSource: 'NSE_FYERS_LIVE',
+  });
+  assert.equal(second, merged);
+});
+

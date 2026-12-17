@@ -1,5 +1,6 @@
 import React, { FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   CheckCircle2,
   Copy,
@@ -37,6 +38,10 @@ export interface UserBrokerConfigPayload {
   subscribedCount: number;
   lastTickAt: number | null;
   feedMode: 'FYERS_1S' | 'UPSTOX_LIVE' | 'ANGEL_ONE_LIVE' | 'DHAN_LIVE' | 'YAHOO_FALLBACK';
+  lastBrokerError?: string;
+  lastBrokerErrorAt?: number;
+  lastLiveQuoteAt?: number | null;
+  activeFeedSource?: string;
   redirectUri: string;
   serverFyersFallbackAvailable: boolean;
   serverFyersClientIdHint?: string;
@@ -483,6 +488,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
   };
 
   const isConnected = Boolean(config?.connected);
+  const hasRuntimeError = Boolean(isConnected && config?.lastBrokerError);
   const isSavedWithoutToken = Boolean(config?.configured && !config.hasAccessToken);
 
   const activeBrokerShortLabel =
@@ -494,11 +500,13 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
           ? 'Dhan'
           : 'Fyers 1s';
 
-  const buttonText = isConnected
-    ? `${activeBrokerShortLabel} Live`
-    : isSavedWithoutToken
-      ? `${activeBrokerShortLabel} Saved`
-      : 'Broker Setup';
+  const buttonText = hasRuntimeError
+    ? `${activeBrokerShortLabel} Attention`
+    : isConnected
+      ? `${activeBrokerShortLabel} Live`
+      : isSavedWithoutToken
+        ? `${activeBrokerShortLabel} Saved`
+        : 'Broker Setup';
 
   return (
     <div className="relative shrink-0">
@@ -511,24 +519,37 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
           if (config) hydrateFormFromConfig(config);
           setModalOpen(true);
         }}
-        aria-label={isConnected ? `${activeBrokerShortLabel} live broker connected` : 'Configure your broker live feed'}
+        title={hasRuntimeError ? config?.lastBrokerError : undefined}
+        aria-label={
+          hasRuntimeError
+            ? `${activeBrokerShortLabel} broker needs attention`
+            : isConnected
+              ? `${activeBrokerShortLabel} live broker connected`
+              : 'Configure your broker live feed'
+        }
         className={`h-9 px-2.5 sm:px-3 text-xs font-medium rounded-md border transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
-          isConnected
-            ? 'bg-[#089981]/15 border-[#089981]/60 text-[#34D399] hover:border-[#34D399]'
-            : isSavedWithoutToken
-              ? 'bg-[#F59E0B]/10 border-[#F59E0B]/50 text-[#FCD34D] hover:border-[#F59E0B]'
-              : 'bg-[#111827] border-[#1E293B] text-[#E2E8F0] hover:border-[#38BDF8]'
+          hasRuntimeError
+            ? 'bg-[#F59E0B]/15 border-[#F59E0B]/70 text-[#FCD34D] hover:border-[#F59E0B]'
+            : isConnected
+              ? 'bg-[#089981]/15 border-[#089981]/60 text-[#34D399] hover:border-[#34D399]'
+              : isSavedWithoutToken
+                ? 'bg-[#F59E0B]/10 border-[#F59E0B]/50 text-[#FCD34D] hover:border-[#F59E0B]'
+                : 'bg-[#111827] border-[#1E293B] text-[#E2E8F0] hover:border-[#38BDF8]'
         }`}
       >
-        <PlugZap
-          className={`w-3.5 h-3.5 ${
-            isConnected
-              ? 'text-[#34D399]'
-              : isSavedWithoutToken
-                ? 'text-[#FCD34D]'
-                : 'text-[#38BDF8]'
-          }`}
-        />
+        {hasRuntimeError ? (
+          <AlertTriangle className="w-3.5 h-3.5 text-[#FCD34D]" />
+        ) : (
+          <PlugZap
+            className={`w-3.5 h-3.5 ${
+              isConnected
+                ? 'text-[#34D399]'
+                : isSavedWithoutToken
+                  ? 'text-[#FCD34D]'
+                  : 'text-[#38BDF8]'
+            }`}
+          />
+        )}
         <span className="hidden md:inline">{buttonText}</span>
       </button>
 
@@ -616,6 +637,17 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
                     </span>
                   )}
                 </div>
+                {config.lastBrokerError && (
+                  <div
+                    role="alert"
+                    className="mt-1.5 p-2 rounded bg-[#F59E0B]/10 border border-[#F59E0B]/40 text-[11px] text-[#FCD34D] flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                    <span>
+                      {config.lastBrokerError} Click Login / Refresh or paste a fresh daily token to restore live {activeBrokerShortLabel} data.
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
