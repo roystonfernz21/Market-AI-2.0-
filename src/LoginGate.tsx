@@ -8,7 +8,13 @@ import React, {
   useState,
 } from 'react';
 import { LockKeyhole, ShieldCheck } from 'lucide-react';
-import { apiUrl, clearAuthSession, setAuthSession } from './engine/api';
+import {
+  apiFetch,
+  apiUrl,
+  clearAuthSession,
+  formatNetworkErrorMessage,
+  setAuthSession,
+} from './engine/api';
 import { PWAInstallButton } from './components/PWAInstallButton';
 
 export type AuthUser = { id: string; role: 'user' | 'admin' };
@@ -49,7 +55,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   const checkStatus = useCallback(async () => {
     setCheckingStatus(true);
     try {
-      const res = await fetch(apiUrl('/api/auth/status'));
+      const res = await apiFetch(apiUrl('/api/auth/status'));
       if (res.ok) {
         const data = (await res.json()) as { needsSetup?: boolean };
         setNeedsSetup(Boolean(data.needsSetup));
@@ -70,7 +76,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
     setError('');
     setBusy(true);
     try {
-      const response = await fetch(apiUrl('/api/auth/login'), {
+      const response = await apiFetch(apiUrl('/api/auth/login'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ id, password }),
@@ -82,7 +88,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       setUser(nextUser);
       setPassword('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to sign in.');
+      setError(formatNetworkErrorMessage(err, 'Unable to sign in.'));
     } finally {
       setBusy(false);
     }
@@ -93,7 +99,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
     setError('');
     setBusy(true);
     try {
-      const response = await fetch(apiUrl('/api/auth/setup'), {
+      const response = await apiFetch(apiUrl('/api/auth/setup'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -112,7 +118,7 @@ export default function LoginGate({ children }: { children: ReactNode }) {
       setUser1Password('');
       setUser2Password('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to complete workspace setup.');
+      setError(formatNetworkErrorMessage(err, 'Unable to complete workspace setup.'));
     } finally {
       setBusy(false);
     }

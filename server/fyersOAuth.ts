@@ -26,32 +26,49 @@ export interface FyersStoredSession {
   expiresAt: number;
 }
 
+const LAUNCH_TTL_MS = 2 * 60 * 1000; // 2 minutes for popup redirect handoff
+const MAX_PENDING_LAUNCHES = 500;
+
+interface PendingOAuthLaunch {
+  authorizeUrl: string;
+  nonce: string;
+  openerOrigin: string;
+  provider: OAuthBrokerProvider;
+  expiresAt: number;
+}
+
 const globalStore = globalThis as typeof globalThis & {
   __fyersPendingStates?: Map<string, PendingOAuthState>;
+  __fyersPendingLaunches?: Map<string, PendingOAuthLaunch>;
   __fyersActiveSession?: FyersStoredSession | null;
 };
 
 const pendingStates = (globalStore.__fyersPendingStates ??= new Map());
+const pendingLaunches = (globalStore.__fyersPendingLaunches ??= new Map());
 
 export const FYERS_STATE_COOKIE_NAME = 'fyers_oauth_state_nonce';
 
-export function getAppUrl(): string {
-  const raw = process.env['APP_URL'] || 'http://localhost:3000';
+export function getAppUrl(fallbackOrigin?: string): string {
+  const raw =
+    (process.env['APP_URL'] ?? '').trim() ||
+    (process.env['RENDER_EXTERNAL_URL'] ?? '').trim() ||
+    (fallbackOrigin ?? '').trim() ||
+    'http://localhost:3000';
   return raw.replace(/\/+$/, '');
 }
 
-export function getExpectedAppOrigin(): string {
+export function getExpectedAppOrigin(fallbackOrigin?: string): string {
   try {
-    return new URL(getAppUrl()).origin;
+    return new URL(getAppUrl(fallbackOrigin)).origin;
   } catch {
     return 'http://localhost:3000';
   }
 }
 
-export function getFyersRedirectUri(): string {
+export function getFyersRedirectUri(fallbackOrigin?: string): string {
   const explicit = (process.env['FYERS_REDIRECT_URI'] ?? '').trim().replace(/\/+$/, '');
   if (explicit) return explicit;
-  return `${getAppUrl()}/auth/callback`;
+  return `${getAppUrl(fallbackOrigin)}/auth/callback`;
 }
 
 export function sha256Hex(value: string): string {
@@ -95,6 +112,44 @@ export function createFyersOAuthState(opts: {
     expiresAt: now + STATE_TTL_MS,
   });
   return { state, nonce };
+}
+
+export function createFyersOAuthLaunch(opts: {
+  authorizeUrl: string;
+  nonce: string;
+  openerOrigin: string;
+  provider?: OAuthBrokerProvider;
+}): string {
+  const now = Date.now();
+  for (const [key, entry] of pendingLaunches.entries()) {
+    if (entry.expiresAt <= now) pendingLaunches.delete(key);
+  }
+  while (pendingLaunches.size >= MAX_PENDING_LAUNCHES) {
+    const oldestKey = pendingLaunches.keys().next().value;
+    if (!oldestKey) break;
+    pendingLaunches.delete(oldestKey);
+  }
+  const token = crypto.randomBytes(32).toString('hex');
+  pendingLaunches.set(token, {
+    authorizeUrl: opts.authorizeUrl,
+    nonce: opts.nonce,
+    openerOrigin: opts.openerOrigin,
+    provider: opts.provider ?? 'FYERS',
+    expiresAt: now + LAUNCH_TTL_MS,
+  });
+  return token;
+}
+
+export function consumeFyersOAuthLaunch(
+  token: string | undefined
+): PendingOAuthLaunch | null {
+  if (!token || !/^[a-f0-9]{64}$/i.test(token.trim())) return null;
+  const cleanToken = token.trim();
+  const entry = pendingLaunches.get(cleanToken);
+  if (!entry) return null;
+  pendingLaunches.delete(cleanToken); // Single-use popup launch token
+  if (entry.expiresAt <= Date.now()) return null;
+  return entry;
 }
 
 export function consumeFyersOAuthState(

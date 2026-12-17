@@ -13,7 +13,9 @@ import {
   FYERS_STATE_COOKIE_NAME,
   OAuthBrokerProvider,
   clearFyersSession,
+  consumeFyersOAuthLaunch,
   consumeFyersOAuthState,
+  createFyersOAuthLaunch,
   createFyersOAuthState,
   getExpectedAppOrigin,
   getFyersRedirectUri,
@@ -1990,27 +1992,54 @@ async function startServer() {
   app.disable('x-powered-by');
   app.use(cookieParser());
 
-  // Allow the GitHub Pages frontend (and local development) to call this API.
+  const normalizeOrigin = (value: string): string =>
+    value.trim().replace(/\/+$/, '').toLowerCase();
+
+  // Allow the GitHub Pages frontend, Capacitor native apps, and local dev to call this API.
   const allowedOrigins = new Set(
-    (process.env.CORS_ORIGINS ?? 'https://roystonfernz21.github.io,http://localhost:5173')
+    (
+      process.env.CORS_ORIGINS ??
+      'https://roystonfernz21.github.io,http://localhost:5173,http://localhost:3000,capacitor://localhost,https://localhost,http://localhost'
+    )
       .split(',')
-      .map((origin) => origin.trim())
+      .map(normalizeOrigin)
       .filter(Boolean)
   );
-  allowedOrigins.add(getExpectedAppOrigin());
+  allowedOrigins.add(normalizeOrigin('https://roystonfernz21.github.io'));
+  allowedOrigins.add(normalizeOrigin(getExpectedAppOrigin()));
+
+  const isAllowedOrigin = (origin: string | undefined): boolean => {
+    if (!origin) return true;
+    return allowedOrigins.has(normalizeOrigin(origin));
+  };
+
+  const getRequestPublicOrigin = (req: express.Request): string | undefined => {
+    const rawHost =
+      (typeof req.headers['x-forwarded-host'] === 'string' && req.headers['x-forwarded-host']) ||
+      req.get('host') ||
+      '';
+    const host = rawHost.split(',')[0].trim();
+    if (!host || !/^[a-z0-9.-]+(:\d{1,5})?$/i.test(host)) return undefined;
+    const rawProto =
+      (typeof req.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto']) ||
+      req.protocol ||
+      'https';
+    const proto = rawProto.split(',')[0].trim().toLowerCase() === 'http' ? 'http' : 'https';
+    return `${proto}://${host}`;
+  };
 
   app.use((req, res, next) => {
-    const origin = req.headers.origin;
-    if (origin && allowedOrigins.has(origin)) {
+    const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (origin && isAllowedOrigin(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
     }
 
     if (req.method === 'OPTIONS') {
-      if (origin && !allowedOrigins.has(origin)) {
+      if (origin && !isAllowedOrigin(origin)) {
         return res.sendStatus(403);
       }
       return res.sendStatus(204);
@@ -2021,12 +2050,44 @@ async function startServer() {
 
   app.use(express.json({ limit: '256kb' }));
 
-  const FYERS_STATE_COOKIE_OPTIONS = {
+  const getCookieOptions = (isHttps: boolean) => ({
     httpOnly: true,
-    secure: true,
-    sameSite: 'none' as const,
+    secure: isHttps,
+    sameSite: (isHttps ? 'none' : 'lax') as 'none' | 'lax',
     path: '/auth/callback',
-  };
+  });
+
+  // First-party popup launch endpoint so browsers set OAuth state cookie first-party on API origin
+  app.get('/auth/start', (req, res) => {
+    const token = typeof req.query['token'] === 'string' ? req.query['token'] : undefined;
+    const launch = consumeFyersOAuthLaunch(token);
+    const reqOrigin = getRequestPublicOrigin(req);
+    const fallbackTarget = getExpectedAppOrigin(reqOrigin);
+
+    if (!launch) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderFyersCallbackHtml(
+            false,
+            fallbackTarget,
+            'Broker OAuth launch link expired. Please click Login again.'
+          )
+        );
+      return;
+    }
+
+    const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+    res.cookie(FYERS_STATE_COOKIE_NAME, launch.nonce, {
+      httpOnly: true,
+      secure: Boolean(isHttps),
+      sameSite: 'lax',
+      path: '/auth/callback',
+      maxAge: 10 * 60 * 1000,
+    });
+    res.redirect(302, launch.authorizeUrl);
+  });
 
   // Multi-Broker OAuth 2.0 callback handler (Fyers API v3 & Upstox API, with and without trailing slash)
   app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
@@ -2041,11 +2102,18 @@ async function startServer() {
         ? req.query['message']
         : undefined);
     const cookieNonce = req.cookies?.[FYERS_STATE_COOKIE_NAME] as string | undefined;
+    const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
 
-    res.clearCookie(FYERS_STATE_COOKIE_NAME, FYERS_STATE_COOKIE_OPTIONS);
+    res.clearCookie(FYERS_STATE_COOKIE_NAME, getCookieOptions(isHttps));
+    res.clearCookie(FYERS_STATE_COOKIE_NAME, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: 'lax',
+      path: '/auth/callback',
+    });
 
     const stateCheck = consumeFyersOAuthState(state, cookieNonce);
-    const targetOrigin = stateCheck.openerOrigin || getExpectedAppOrigin();
+    const targetOrigin = stateCheck.openerOrigin || getExpectedAppOrigin(getRequestPublicOrigin(req));
     const provider: OAuthBrokerProvider = stateCheck.broker ?? 'FYERS';
 
     if (errorParam || !authCode || !stateCheck.valid) {
@@ -2228,7 +2296,7 @@ async function startServer() {
     res.json({ status: 'ok', service: 'MarketLab API' });
   });
 
-  const buildUserBrokerConfigResponse = (user: MarketLabUser) => {
+  const buildUserBrokerConfigResponse = (user: MarketLabUser, publicOrigin?: string) => {
     const vault = getUserBrokerVault();
     const record = vault.getUserBroker(user.id);
     const summary = toPublicBrokerSummary(record);
@@ -2270,7 +2338,7 @@ async function startServer() {
       activeFeedSource:
         runtime.lastFeedSource ??
         (connected ? getFeedSourceForBroker(record?.broker ?? 'FYERS') : 'NSE_YAHOO_LIVE'),
-      redirectUri: getFyersRedirectUri(),
+      redirectUri: getFyersRedirectUri(publicOrigin),
       serverFyersFallbackAvailable: Boolean(serverCreds),
       serverFyersClientIdHint: serverCreds
         ? `${serverCreds.clientId.slice(0, 4)}…${serverCreds.clientId.slice(-4)}`
@@ -2284,12 +2352,12 @@ async function startServer() {
   app.get('/api/broker/config', (req, res) => {
     const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
     res.setHeader('Cache-Control', 'no-store');
-    res.json(buildUserBrokerConfigResponse(user));
+    res.json(buildUserBrokerConfigResponse(user, getRequestPublicOrigin(req)));
   });
 
   app.post('/api/broker/config', async (req, res) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) {
       res.status(403).json({ error: 'Forbidden origin' });
       return;
     }
@@ -2375,7 +2443,7 @@ async function startServer() {
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       ok: true,
-      config: buildUserBrokerConfigResponse(user),
+      config: buildUserBrokerConfigResponse(user, getRequestPublicOrigin(req)),
       verification,
     });
   });
@@ -2405,7 +2473,8 @@ async function startServer() {
       }
     }
 
-    const redirectUri = getFyersRedirectUri();
+    const publicOrigin = getRequestPublicOrigin(req);
+    const redirectUri = getFyersRedirectUri(publicOrigin);
     if (!clientId || !secretKey) {
       res.status(400).json({
         error:
@@ -2417,8 +2486,9 @@ async function startServer() {
       return;
     }
 
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    const openerOrigin = allowedOrigins.has(reqOrigin) ? reqOrigin : getExpectedAppOrigin();
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const openerOrigin =
+      reqOrigin && isAllowedOrigin(reqOrigin) ? reqOrigin : getExpectedAppOrigin(publicOrigin);
     const { state, nonce } = createFyersOAuthState({
       openerOrigin,
       redirectUri,
@@ -2427,25 +2497,36 @@ async function startServer() {
       clientId,
       secretKey,
     });
+    const authorizeUrl =
+      provider === 'UPSTOX'
+        ? buildUpstoxAuthorizeUrl({ clientId, redirectUri, state })
+        : buildFyersAuthorizeUrl({ clientId, redirectUri, state });
+    const launchToken = createFyersOAuthLaunch({
+      authorizeUrl,
+      nonce,
+      openerOrigin,
+      provider,
+    });
+    const publicBase = publicOrigin ?? getExpectedAppOrigin(publicOrigin);
+    const launchUrl = `${publicBase.replace(/\/+$/, '')}/auth/start?token=${encodeURIComponent(launchToken)}`;
 
+    const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
     res.cookie(FYERS_STATE_COOKIE_NAME, nonce, {
-      ...FYERS_STATE_COOKIE_OPTIONS,
+      ...getCookieOptions(isHttps),
       maxAge: 10 * 60 * 1000,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       broker: provider,
-      url:
-        provider === 'UPSTOX'
-          ? buildUpstoxAuthorizeUrl({ clientId, redirectUri, state })
-          : buildFyersAuthorizeUrl({ clientId, redirectUri, state }),
+      url: authorizeUrl,
+      launchUrl,
       redirectUri,
     });
   });
 
   app.post('/api/broker/disconnect', (req, res) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) {
       res.status(403).json({ error: 'Forbidden origin' });
       return;
     }
@@ -2463,12 +2544,12 @@ async function startServer() {
       ensureStreamingActive();
     }
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
+    res.json({ ok: true, config: buildUserBrokerConfigResponse(user, getRequestPublicOrigin(req)) });
   });
 
-  app.delete('/api/broker/config', (req, res) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+  const handleRemoveUserBroker = (req: express.Request, res: express.Response) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) {
       res.status(403).json({ error: 'Forbidden origin' });
       return;
     }
@@ -2481,13 +2562,16 @@ async function startServer() {
       ensureStreamingActive();
     }
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
-  });
+    res.json({ ok: true, config: buildUserBrokerConfigResponse(user, getRequestPublicOrigin(req)) });
+  };
+
+  app.delete('/api/broker/config', handleRemoveUserBroker);
+  app.post('/api/broker/remove', handleRemoveUserBroker);
 
   // Legacy Fyers API v3 endpoints (backed by per-user vault + server fallback)
   app.get('/api/fyers/status', (req, res) => {
     const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
-    const cfg = buildUserBrokerConfigResponse(user);
+    const cfg = buildUserBrokerConfigResponse(user, getRequestPublicOrigin(req));
     res.setHeader('Cache-Control', 'no-store');
     res.json({
       configured: cfg.configured || cfg.serverFyersFallbackAvailable,
@@ -2512,17 +2596,19 @@ async function startServer() {
         ? { clientId: userRecord.clientId, secretKey: userRecord.secretKey }
         : serverCreds;
 
+    const publicOrigin = getRequestPublicOrigin(req);
+    const redirectUri = getFyersRedirectUri(publicOrigin);
     if (!creds) {
       res.status(400).json({
         error: 'Save your Fyers App ID and Secret Key in Broker Setup first.',
-        redirectUri: getFyersRedirectUri(),
+        redirectUri,
       });
       return;
     }
 
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    const openerOrigin = allowedOrigins.has(reqOrigin) ? reqOrigin : getExpectedAppOrigin();
-    const redirectUri = getFyersRedirectUri();
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    const openerOrigin =
+      reqOrigin && isAllowedOrigin(reqOrigin) ? reqOrigin : getExpectedAppOrigin(publicOrigin);
     const { state, nonce } = createFyersOAuthState({
       openerOrigin,
       redirectUri,
@@ -2531,25 +2617,36 @@ async function startServer() {
       clientId: creds.clientId,
       secretKey: creds.secretKey,
     });
+    const authorizeUrl = buildFyersAuthorizeUrl({
+      clientId: creds.clientId,
+      redirectUri,
+      state,
+    });
+    const launchToken = createFyersOAuthLaunch({
+      authorizeUrl,
+      nonce,
+      openerOrigin,
+      provider: 'FYERS',
+    });
+    const publicBase = publicOrigin ?? getExpectedAppOrigin(publicOrigin);
+    const launchUrl = `${publicBase.replace(/\/+$/, '')}/auth/start?token=${encodeURIComponent(launchToken)}`;
 
+    const isHttps = Boolean(req.secure || req.headers['x-forwarded-proto'] === 'https');
     res.cookie(FYERS_STATE_COOKIE_NAME, nonce, {
-      ...FYERS_STATE_COOKIE_OPTIONS,
+      ...getCookieOptions(isHttps),
       maxAge: 10 * 60 * 1000,
     });
     res.setHeader('Cache-Control', 'no-store');
     res.json({
-      url: buildFyersAuthorizeUrl({
-        clientId: creds.clientId,
-        redirectUri,
-        state,
-      }),
+      url: authorizeUrl,
+      launchUrl,
       redirectUri,
     });
   });
 
   app.post('/api/fyers/disconnect', (req, res) => {
-    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
-    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) {
       res.status(403).json({ error: 'Forbidden origin' });
       return;
     }

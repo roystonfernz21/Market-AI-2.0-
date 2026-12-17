@@ -13,7 +13,12 @@ import {
   Unplug,
   X,
 } from 'lucide-react';
-import { apiFetch, apiUrl } from '../engine/api';
+import {
+  apiFetch,
+  apiUrl,
+  formatNetworkErrorMessage,
+  resolveBrokerCallbackUrl,
+} from '../engine/api';
 
 export type SupportedBrokerId = 'FYERS' | 'UPSTOX' | 'ANGEL_ONE' | 'DHAN';
 
@@ -201,7 +206,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
   const fetchConfig = useCallback(
     async (hydrate = false): Promise<UserBrokerConfigPayload | null> => {
       try {
-        const res = await apiFetch(apiUrl('/api/broker/config'), { credentials: 'include' });
+        const res = await apiFetch(apiUrl('/api/broker/config'));
         const ct = res.headers.get('content-type') ?? '';
         if (!res.ok || !ct.includes('application/json')) return null;
         const data = (await res.json()) as UserBrokerConfigPayload;
@@ -302,7 +307,6 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     try {
       const res = await apiFetch(apiUrl('/api/broker/config'), {
         method: 'POST',
-        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           broker: selectedBroker,
@@ -313,6 +317,13 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
           autoConnect: true,
         }),
       });
+      const ct = res.headers.get('content-type') ?? '';
+      if (!ct.includes('application/json')) {
+        setErrorMsg(
+          `Unable to save broker details (HTTP ${res.status || 'error'}). Please wait a moment for the API server and try again.`
+        );
+        return null;
+      }
       const data = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
         error?: string;
@@ -320,7 +331,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
         verification?: { verified?: boolean; note?: string };
       };
       if (!res.ok || !data.ok || !data.config) {
-        setErrorMsg(data.error || 'Unable to save broker details.');
+        setErrorMsg(data.error || `Unable to save broker details (HTTP ${res.status}).`);
         return null;
       }
 
@@ -342,7 +353,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
       }
       return data.config;
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to save broker details.');
+      setErrorMsg(formatNetworkErrorMessage(err, 'Unable to save broker details.'));
       return null;
     } finally {
       setSaving(false);
@@ -381,17 +392,21 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     setOauthConnecting(true);
     try {
       const res = await apiFetch(
-        apiUrl(`/api/broker/oauth/url?broker=${encodeURIComponent(selectedBroker)}`),
-        { credentials: 'include' }
+        apiUrl(`/api/broker/oauth/url?broker=${encodeURIComponent(selectedBroker)}`)
       );
-      const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
-      if (!res.ok || !data.url) {
+      const data = (await res.json().catch(() => ({}))) as {
+        url?: string;
+        launchUrl?: string;
+        error?: string;
+      };
+      const popupTargetUrl = data.launchUrl || data.url;
+      if (!res.ok || !popupTargetUrl) {
         setOauthConnecting(false);
         setErrorMsg(data.error || 'Unable to generate broker OAuth URL.');
         return;
       }
 
-      const popup = window.open(data.url, 'market_ai_broker_oauth', 'width=600,height=720');
+      const popup = window.open(popupTargetUrl, 'market_ai_broker_oauth', 'width=600,height=720');
       if (!popup) {
         setOauthConnecting(false);
         setErrorMsg('Popup was blocked. Please allow popups for this site and try again.');
@@ -413,7 +428,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
       }, 500);
     } catch (err) {
       setOauthConnecting(false);
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to start broker OAuth.');
+      setErrorMsg(formatNetworkErrorMessage(err, 'Unable to start broker OAuth.'));
     }
   };
 
@@ -424,7 +439,6 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     try {
       const res = await apiFetch(apiUrl('/api/broker/disconnect'), {
         method: 'POST',
-        credentials: 'include',
       });
       const data = (await res.json().catch(() => ({}))) as { config?: UserBrokerConfigPayload };
       if (data.config) {
@@ -435,8 +449,8 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
       }
       setNoticeMsg('Daily token cleared. Your App ID and Secret Key remain saved.');
       onConnectedRefresh?.();
-    } catch {
-      setErrorMsg('Unable to clear broker token.');
+    } catch (err) {
+      setErrorMsg(formatNetworkErrorMessage(err, 'Unable to clear broker token.'));
     } finally {
       setDisconnecting(false);
     }
@@ -447,11 +461,20 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     setErrorMsg(null);
     setNoticeMsg(null);
     try {
-      const res = await apiFetch(apiUrl('/api/broker/config'), {
-        method: 'DELETE',
-        credentials: 'include',
-      });
+      let res: Response;
+      try {
+        res = await apiFetch(apiUrl('/api/broker/config'), { method: 'DELETE' });
+        if (res.status === 404 || res.status === 405) {
+          res = await apiFetch(apiUrl('/api/broker/remove'), { method: 'POST' });
+        }
+      } catch {
+        res = await apiFetch(apiUrl('/api/broker/remove'), { method: 'POST' });
+      }
       const data = (await res.json().catch(() => ({}))) as { config?: UserBrokerConfigPayload };
+      if (!res.ok) {
+        setErrorMsg('Unable to remove saved broker details.');
+        return;
+      }
       if (data.config) {
         setConfig(data.config);
         onStatusChange?.(data.config);
@@ -464,8 +487,8 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
       setAccessToken('');
       setNoticeMsg('Saved broker details removed from your account.');
       onConnectedRefresh?.();
-    } catch {
-      setErrorMsg('Unable to remove saved broker details.');
+    } catch (err) {
+      setErrorMsg(formatNetworkErrorMessage(err, 'Unable to remove saved broker details.'));
     } finally {
       setDisconnecting(false);
     }
@@ -477,7 +500,7 @@ export const BrokerConnectControl: React.FC<BrokerConnectControlProps> = ({
     setModalOpen(false);
   };
 
-  const callbackUrl = config?.redirectUri || `${window.location.origin}/auth/callback`;
+  const callbackUrl = resolveBrokerCallbackUrl(config?.redirectUri);
 
   const handleCopyCallback = () => {
     if (!navigator.clipboard) return;
