@@ -12,6 +12,12 @@
     font-family: var(--font-sans);
     background-color: #0b111a;
     color: #e2e8f0;
+    overscroll-behavior-y: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    padding-top: env(safe-area-inset-top);
   }
 
   h1, h2, h3, h4 {

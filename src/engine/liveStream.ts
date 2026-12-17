@@ -11,7 +11,12 @@ export interface LiveQuoteTick {
   dayLow?: number;
   dayVolume?: number;
   timestampMs: number;
-  source: 'YAHOO_WS_STREAM' | 'YAHOO_QUOTE_POLL' | 'SNAPSHOT';
+  source:
+    | 'FYERS_WS_1S'
+    | 'FYERS_REST_QUOTE'
+    | 'YAHOO_WS_STREAM'
+    | 'YAHOO_QUOTE_POLL'
+    | 'SNAPSHOT';
 }
 
 export type StreamServerMessage =

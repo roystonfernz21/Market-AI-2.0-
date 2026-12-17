@@ -2,11 +2,47 @@ import fs from 'fs';
 import http from 'http';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'crypto';
 import express from 'express';
+import cookieParser from 'cookie-parser';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, Type } from '@google/genai';
 import { createServer as createViteServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
+import { buildFyersAuthorizeUrl } from './src/engine/fyers';
+import {
+  FYERS_STATE_COOKIE_NAME,
+  OAuthBrokerProvider,
+  clearFyersSession,
+  consumeFyersOAuthState,
+  createFyersOAuthState,
+  getExpectedAppOrigin,
+  getFyersRedirectUri,
+  getFyersSession,
+  renderFyersCallbackHtml,
+} from './server/fyersOAuth';
+import {
+  FyersAuthCreds,
+  FyersRealtimeStreamManager,
+  exchangeFyersAuthCode,
+  fetchFyersHistoryCandles,
+  fetchFyersQuotesBatch,
+  fetchGrowwEquityCandles,
+  getFyersCredentials,
+  isFyersConfigured,
+} from './server/fyersClient';
+import {
+  UserBrokerRecord,
+  getUserBrokerVault,
+  isSupportedBroker,
+  toPublicBrokerSummary,
+} from './server/userBrokerVault';
+import {
+  buildUpstoxAuthorizeUrl,
+  exchangeUpstoxAuthCode,
+  fetchUserBrokerCandles,
+  fetchUserBrokerQuotesBatch,
+  verifyBrokerAccessToken,
+} from './server/brokerLiveClient';
 import {
   ALLOWED_SYMBOLS,
   NSE_FO_UNIVERSE,
@@ -224,6 +260,43 @@ async function fetchYahooCandles(
       clearTimeout(timer);
     }
   }
+  return null;
+}
+
+async function fetchLiveNseCandlesWithFailover(
+  symbol: string,
+  yahooSymbol: string,
+  range: string,
+  interval: string,
+  userId?: string
+): Promise<{ candles: OhlcBar[]; source: string } | null> {
+  if (userId) {
+    const userBroker = getUserBrokerVault().getUserBroker(userId);
+    if (userBroker && userBroker.accessToken) {
+      const userBrokerResult = await fetchUserBrokerCandles(userBroker, symbol, interval);
+      if (userBrokerResult && userBrokerResult.candles.length >= 20) {
+        return userBrokerResult;
+      }
+    }
+  }
+
+  if (getFyersSession()) {
+    const fyersBars = await fetchFyersHistoryCandles(symbol, interval);
+    if (fyersBars && fyersBars.length >= 20) {
+      return { candles: fyersBars, source: 'NSE_FYERS_LIVE' };
+    }
+  }
+
+  const yahooBars = await fetchYahooCandles(yahooSymbol, range, interval);
+  if (yahooBars && yahooBars.length >= 20) {
+    return { candles: yahooBars, source: 'NSE_YAHOO_LIVE' };
+  }
+
+  const growwBars = await fetchGrowwEquityCandles(symbol, interval);
+  if (growwBars && growwBars.length >= 20) {
+    return { candles: growwBars, source: 'NSE_GROWW_LIVE' };
+  }
+
   return null;
 }
 
@@ -982,6 +1055,35 @@ async function startServer() {
     },
   });
   const clientFocusMap = new Map<WebSocket, string>();
+  const clientUserMap = new Map<WebSocket, MarketLabUser>();
+
+  const resolveActiveBrokerForStreaming = (): {
+    fyersAuth: FyersAuthCreds | null;
+    userRecord: UserBrokerRecord | null;
+  } => {
+    const vault = getUserBrokerVault();
+    let fallbackRecord: UserBrokerRecord | null = null;
+    for (const user of clientUserMap.values()) {
+      const rec = vault.getUserBroker(user.id);
+      if (rec && rec.accessToken && rec.autoConnect) {
+        if (rec.broker === 'FYERS') {
+          return {
+            fyersAuth: { clientId: rec.clientId, accessToken: rec.accessToken },
+            userRecord: rec,
+          };
+        }
+        if (!fallbackRecord) fallbackRecord = rec;
+      }
+    }
+    const globalFyers = getFyersSession();
+    if (globalFyers) {
+      return {
+        fyersAuth: { clientId: globalFyers.clientId, accessToken: globalFyers.accessToken },
+        userRecord: fallbackRecord,
+      };
+    }
+    return { fyersAuth: null, userRecord: fallbackRecord };
+  };
 
   let upstreamWs: WebSocket | null = null;
   let upstreamReconnectTimer: NodeJS.Timeout | null = null;
@@ -1013,7 +1115,20 @@ async function startServer() {
     });
   };
 
+  const fyersStream = new FyersRealtimeStreamManager({
+    onTick: (tick) => {
+      if (wss.clients.size > 0) {
+        emitTicks([tick]);
+      } else {
+        latestQuotes.set(tick.symbol, tick);
+      }
+    },
+    getExisting: (sym) => latestQuotes.get(sym),
+    yahooLookup: (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`,
+  });
+
   const closeUpstreamStream = () => {
+    fyersStream.disconnect();
     if (upstreamReconnectTimer) {
       clearTimeout(upstreamReconnectTimer);
       upstreamReconnectTimer = null;
@@ -1123,7 +1238,51 @@ async function startServer() {
     try {
       const targetSymbols = new Set<string>(['NIFTY', 'BANKNIFTY', 'INDIAVIX']);
       for (const focus of clientFocusMap.values()) {
-        if (symbolToYahoo.has(focus)) targetSymbols.add(focus);
+        if (focus) targetSymbols.add(focus);
+      }
+
+      const { fyersAuth, userRecord } = resolveActiveBrokerForStreaming();
+
+      // If any connected user has Fyers API v3 saved (or server Fyers session is active), use 1s DataSocket + batch quotes
+      if (fyersAuth) {
+        fyersStream.ensureConnected(
+          [
+            'NIFTY',
+            'BANKNIFTY',
+            'INDIAVIX',
+            ...Array.from(targetSymbols),
+            ...FO_ROTATION_SYMBOLS,
+          ],
+          fyersAuth
+        );
+
+        // Supplement DataSocket with a fast 50-symbol Fyers REST quote batch when socket is connecting or idle
+        const lastWsTick = fyersStream.getLastTickAt() ?? 0;
+        if (!fyersStream.isConnected() || Date.now() - lastWsTick > 2500) {
+          const batchList = Array.from(
+            new Set([...Array.from(targetSymbols), ...FO_ROTATION_SYMBOLS])
+          ).slice(0, 50);
+          const fyersTicks = await fetchFyersQuotesBatch(
+            batchList,
+            (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`,
+            fyersAuth
+          );
+          if (fyersTicks.length > 0 && wss.clients.size > 0) {
+            emitTicks(fyersTicks);
+            return;
+          }
+        } else {
+          return;
+        }
+      } else if (userRecord && userRecord.accessToken) {
+        const brokerTicks = await fetchUserBrokerQuotesBatch(
+          userRecord,
+          Array.from(targetSymbols),
+          (sym) => symbolToYahoo.get(sym) ?? `${sym}.NS`
+        );
+        if (brokerTicks.length > 0 && wss.clients.size > 0) {
+          emitTicks(brokerTicks);
+        }
       }
 
       // Rotate 4 additional F&O stocks each cycle so the full NSE universe stays fresh
@@ -1161,12 +1320,27 @@ async function startServer() {
       clearTimeout(upstreamIdleCloseTimer);
       upstreamIdleCloseTimer = null;
     }
+    const { fyersAuth } = resolveActiveBrokerForStreaming();
+    if (fyersAuth) {
+      fyersStream.ensureConnected(
+        [
+          'NIFTY',
+          'BANKNIFTY',
+          'INDIAVIX',
+          ...Array.from(clientFocusMap.values()),
+          ...FO_ROTATION_SYMBOLS,
+        ],
+        fyersAuth
+      );
+    } else {
+      fyersStream.disconnect();
+    }
     connectUpstreamYahooStream();
     if (!activeQuoteTimer) {
       void runActiveRealQuoteCycle();
       activeQuoteTimer = setInterval(() => {
         void runActiveRealQuoteCycle();
-      }, 1500);
+      }, 1000);
     }
   };
 
@@ -1186,7 +1360,11 @@ async function startServer() {
     }
   };
 
-  wss.on('connection', (client) => {
+  wss.on('connection', (client, req) => {
+    const wsUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+    if (wsUser) {
+      clientUserMap.set(client, wsUser);
+    }
     clientFocusMap.set(client, 'NIFTY');
     ensureStreamingActive();
 
@@ -1235,9 +1413,29 @@ async function startServer() {
                 upstreamWs.send(JSON.stringify({ subscribe: [resolved.yahooSymbol] }));
               }
             }
-            void fetchYahooLiveQuote(resolved.symbol, resolved.yahooSymbol).then((tick) => {
-              if (tick && wss.clients.size > 0) emitTicks([tick]);
-            });
+            const clientUser = clientUserMap.get(client);
+            const userBroker = clientUser
+              ? getUserBrokerVault().getUserBroker(clientUser.id)
+              : null;
+            const fyersAuth =
+              userBroker?.broker === 'FYERS' && userBroker.accessToken
+                ? { clientId: userBroker.clientId, accessToken: userBroker.accessToken }
+                : getFyersSession();
+
+            if (fyersAuth) {
+              fyersStream.subscribeSymbols([resolved.symbol]);
+              void fetchFyersQuotesBatch(
+                [resolved.symbol],
+                (s) => symbolToYahoo.get(s) ?? `${s}.NS`,
+                fyersAuth
+              ).then((ticks) => {
+                if (ticks.length > 0 && wss.clients.size > 0) emitTicks(ticks);
+              });
+            } else {
+              void fetchYahooLiveQuote(resolved.symbol, resolved.yahooSymbol).then((tick) => {
+                if (tick && wss.clients.size > 0) emitTicks([tick]);
+              });
+            }
           });
         }
       } catch {
@@ -1247,6 +1445,7 @@ async function startServer() {
 
     const handleDisconnect = () => {
       clientFocusMap.delete(client);
+      clientUserMap.delete(client);
       stopStreamingIfIdle();
     };
 
@@ -1254,7 +1453,9 @@ async function startServer() {
     client.on('error', handleDisconnect);
   });
 
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
+  app.use(cookieParser());
 
   // Allow the GitHub Pages frontend (and local development) to call this API.
   const allowedOrigins = new Set(
@@ -1263,13 +1464,15 @@ async function startServer() {
       .map((origin) => origin.trim())
       .filter(Boolean)
   );
+  allowedOrigins.add(getExpectedAppOrigin());
 
   app.use((req, res, next) => {
     const origin = req.headers.origin;
     if (origin && allowedOrigins.has(origin)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
     }
 
@@ -1284,6 +1487,107 @@ async function startServer() {
   });
 
   app.use(express.json({ limit: '256kb' }));
+
+  const FYERS_STATE_COOKIE_OPTIONS = {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/auth/callback',
+  };
+
+  // Multi-Broker OAuth 2.0 callback handler (Fyers API v3 & Upstox API, with and without trailing slash)
+  app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+    const authCode =
+      (typeof req.query['auth_code'] === 'string' && req.query['auth_code'].trim()) ||
+      (typeof req.query['code'] === 'string' && req.query['code'].trim()) ||
+      undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const errorParam =
+      (typeof req.query['error'] === 'string' && req.query['error']) ||
+      (req.query['s'] === 'error' && typeof req.query['message'] === 'string'
+        ? req.query['message']
+        : undefined);
+    const cookieNonce = req.cookies?.[FYERS_STATE_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(FYERS_STATE_COOKIE_NAME, FYERS_STATE_COOKIE_OPTIONS);
+
+    const stateCheck = consumeFyersOAuthState(state, cookieNonce);
+    const targetOrigin = stateCheck.openerOrigin || getExpectedAppOrigin();
+    const provider: OAuthBrokerProvider = stateCheck.broker ?? 'FYERS';
+
+    if (errorParam || !authCode || !stateCheck.valid) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderFyersCallbackHtml(
+            false,
+            targetOrigin,
+            errorParam || 'Invalid or expired broker OAuth state. Please try connecting again.',
+            provider
+          )
+        );
+      return;
+    }
+
+    try {
+      const vault = getUserBrokerVault();
+      if (provider === 'UPSTOX') {
+        if (!stateCheck.clientId || !stateCheck.secretKey || !stateCheck.redirectUri) {
+          throw new Error('Upstox API Key and Secret Key are required to complete OAuth.');
+        }
+        const exchanged = await exchangeUpstoxAuthCode({
+          code: authCode,
+          clientId: stateCheck.clientId,
+          secretKey: stateCheck.secretKey,
+          redirectUri: stateCheck.redirectUri,
+        });
+        if (stateCheck.userId) {
+          vault.upsertUserBroker(stateCheck.userId, {
+            broker: 'UPSTOX',
+            clientId: stateCheck.clientId,
+            secretKey: stateCheck.secretKey,
+            accessToken: exchanged.accessToken,
+            profileName: exchanged.profileName,
+            fyId: exchanged.fyId,
+            autoConnect: true,
+          });
+        }
+      } else {
+        const overrideCreds =
+          stateCheck.clientId && stateCheck.secretKey
+            ? { clientId: stateCheck.clientId, secretKey: stateCheck.secretKey }
+            : undefined;
+        const session = await exchangeFyersAuthCode(
+          authCode,
+          overrideCreds,
+          !stateCheck.userId
+        );
+        if (stateCheck.userId) {
+          vault.upsertUserBroker(stateCheck.userId, {
+            broker: 'FYERS',
+            clientId: session.clientId,
+            secretKey: stateCheck.secretKey,
+            accessToken: session.accessToken,
+            profileName: session.profileName,
+            fyId: session.fyId,
+            autoConnect: true,
+          });
+        }
+      }
+
+      candleCache.clear();
+      cachedOverview = null;
+      if (wss.clients.size > 0) {
+        ensureStreamingActive();
+      }
+      res.status(200).type('html').send(renderFyersCallbackHtml(true, targetOrigin, undefined, provider));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Broker token exchange failed.';
+      // Never return 502/503/504 from /auth/callback (Nginx intercepts those with warmup.html)
+      res.status(500).type('html').send(renderFyersCallbackHtml(false, targetOrigin, msg, provider));
+    }
+  });
 
   app.get('/api/auth/status', (_req, res) => {
     const configuredViaEnv = hasEnvPasswordsConfigured();
@@ -1384,6 +1688,327 @@ async function startServer() {
     res.json({ status: 'ok', service: 'MarketLab API' });
   });
 
+  const buildUserBrokerConfigResponse = (user: MarketLabUser) => {
+    const vault = getUserBrokerVault();
+    const record = vault.getUserBroker(user.id);
+    const summary = toPublicBrokerSummary(record);
+    const globalFyers = getFyersSession();
+    const serverCreds = getFyersCredentials();
+
+    const userConnected = Boolean(record?.accessToken);
+    const usingServerFallback = !record && Boolean(globalFyers);
+    const connected = userConnected || usingServerFallback;
+
+    let feedMode:
+      | 'FYERS_1S'
+      | 'UPSTOX_LIVE'
+      | 'ANGEL_ONE_LIVE'
+      | 'DHAN_LIVE'
+      | 'YAHOO_FALLBACK' = 'YAHOO_FALLBACK';
+    if (record?.accessToken) {
+      if (record.broker === 'FYERS') feedMode = 'FYERS_1S';
+      else if (record.broker === 'UPSTOX') feedMode = 'UPSTOX_LIVE';
+      else if (record.broker === 'ANGEL_ONE') feedMode = 'ANGEL_ONE_LIVE';
+      else if (record.broker === 'DHAN') feedMode = 'DHAN_LIVE';
+    } else if (usingServerFallback) {
+      feedMode = 'FYERS_1S';
+    }
+
+    return {
+      ...summary,
+      userId: user.id,
+      connected,
+      usingServerFallback,
+      streamActive: feedMode === 'FYERS_1S' && fyersStream.isConnected(),
+      subscribedCount: fyersStream.getSubscribedCount(),
+      lastTickAt: fyersStream.getLastTickAt(),
+      feedMode,
+      redirectUri: getFyersRedirectUri(),
+      serverFyersFallbackAvailable: Boolean(serverCreds),
+      serverFyersClientIdHint: serverCreds
+        ? `${serverCreds.clientId.slice(0, 4)}…${serverCreds.clientId.slice(-4)}`
+        : undefined,
+      profileName: summary.profileName ?? (usingServerFallback ? globalFyers?.profileName : undefined),
+      fyId: summary.fyId ?? (usingServerFallback ? globalFyers?.fyId : undefined),
+    };
+  };
+
+  // Per-User Multi-Broker Vault Endpoints (Fyers API v3, Upstox API, Angel One SmartAPI, DhanHQ v2)
+  app.get('/api/broker/config', (req, res) => {
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(buildUserBrokerConfigResponse(user));
+  });
+
+  app.post('/api/broker/config', async (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const broker = body.broker;
+    const clientId = typeof body.clientId === 'string' ? body.clientId.trim() : '';
+    const secretKey = typeof body.secretKey === 'string' ? body.secretKey.trim() : undefined;
+    const clientCode = typeof body.clientCode === 'string' ? body.clientCode.trim() : undefined;
+    const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim() : undefined;
+    const autoConnect = typeof body.autoConnect === 'boolean' ? body.autoConnect : true;
+    const verifyToken = body.verifyToken !== false;
+
+    if (!isSupportedBroker(broker)) {
+      res.status(400).json({ error: 'Unsupported broker selected.' });
+      return;
+    }
+    if (!clientId || clientId.length < 3 || clientId.length > 120) {
+      res.status(400).json({ error: 'Please enter a valid Broker App ID / Client ID.' });
+      return;
+    }
+    if (secretKey && secretKey.length > 256) {
+      res.status(400).json({ error: 'Secret key is too long.' });
+      return;
+    }
+    if (accessToken && accessToken.length > 4096) {
+      res.status(400).json({ error: 'Access token is too long.' });
+      return;
+    }
+
+    const vault = getUserBrokerVault();
+    const saved = vault.upsertUserBroker(user.id, {
+      broker,
+      clientId,
+      secretKey,
+      clientCode,
+      accessToken,
+      autoConnect,
+    });
+
+    let verification: { verified: boolean; note?: string } = {
+      verified: false,
+      note: 'Broker details encrypted and saved to your account.',
+    };
+
+    if (saved.accessToken && verifyToken) {
+      const check = await verifyBrokerAccessToken({
+        broker: saved.broker,
+        clientId: saved.clientId,
+        clientCode: saved.clientCode,
+        accessToken: saved.accessToken,
+      });
+      verification = { verified: check.verified, note: check.note };
+      if (check.profileName || check.fyId) {
+        vault.updateUserToken(user.id, {
+          accessToken: saved.accessToken,
+          profileName: check.profileName,
+          fyId: check.fyId,
+        });
+      }
+    }
+
+    candleCache.clear();
+    cachedOverview = null;
+    if (wss.clients.size > 0) {
+      ensureStreamingActive();
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      config: buildUserBrokerConfigResponse(user),
+      verification,
+    });
+  });
+
+  app.get('/api/broker/oauth/url', (req, res) => {
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const vault = getUserBrokerVault();
+    const userRecord = vault.getUserBroker(user.id);
+    const requestedBroker =
+      typeof req.query.broker === 'string' ? req.query.broker.toUpperCase().trim() : undefined;
+
+    const provider: OAuthBrokerProvider =
+      requestedBroker === 'UPSTOX' || (!requestedBroker && userRecord?.broker === 'UPSTOX')
+        ? 'UPSTOX'
+        : 'FYERS';
+
+    let clientId = '';
+    let secretKey = '';
+    if (userRecord && userRecord.broker === provider && userRecord.clientId && userRecord.secretKey) {
+      clientId = userRecord.clientId;
+      secretKey = userRecord.secretKey;
+    } else if (provider === 'FYERS') {
+      const serverCreds = getFyersCredentials();
+      if (serverCreds) {
+        clientId = serverCreds.clientId;
+        secretKey = serverCreds.secretKey;
+      }
+    }
+
+    const redirectUri = getFyersRedirectUri();
+    if (!clientId || !secretKey) {
+      res.status(400).json({
+        error:
+          provider === 'UPSTOX'
+            ? 'Save your Upstox API Key and API Secret first, then click Login with Upstox.'
+            : 'Save your Fyers App ID and Secret Key first (they will stay saved for your account), then click Login with Fyers.',
+        redirectUri,
+      });
+      return;
+    }
+
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const openerOrigin = allowedOrigins.has(reqOrigin) ? reqOrigin : getExpectedAppOrigin();
+    const { state, nonce } = createFyersOAuthState({
+      openerOrigin,
+      redirectUri,
+      userId: user.id,
+      broker: provider,
+      clientId,
+      secretKey,
+    });
+
+    res.cookie(FYERS_STATE_COOKIE_NAME, nonce, {
+      ...FYERS_STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      broker: provider,
+      url:
+        provider === 'UPSTOX'
+          ? buildUpstoxAuthorizeUrl({ clientId, redirectUri, state })
+          : buildFyersAuthorizeUrl({ clientId, redirectUri, state }),
+      redirectUri,
+    });
+  });
+
+  app.post('/api/broker/disconnect', (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const vault = getUserBrokerVault();
+    if (vault.getUserBroker(user.id)) {
+      vault.clearUserToken(user.id);
+    } else {
+      clearFyersSession();
+    }
+    candleCache.clear();
+    cachedOverview = null;
+    if (wss.clients.size > 0) {
+      ensureStreamingActive();
+    } else {
+      fyersStream.disconnect();
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
+  });
+
+  app.delete('/api/broker/config', (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    getUserBrokerVault().deleteUserBroker(user.id);
+    candleCache.clear();
+    cachedOverview = null;
+    if (wss.clients.size > 0) {
+      ensureStreamingActive();
+    } else {
+      fyersStream.disconnect();
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, config: buildUserBrokerConfigResponse(user) });
+  });
+
+  // Legacy Fyers API v3 endpoints (backed by per-user vault + server fallback)
+  app.get('/api/fyers/status', (req, res) => {
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const cfg = buildUserBrokerConfigResponse(user);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      configured: cfg.configured || cfg.serverFyersFallbackAvailable,
+      connected: cfg.connected,
+      streamActive: cfg.streamActive,
+      subscribedCount: cfg.subscribedCount,
+      profileName: cfg.profileName,
+      fyId: cfg.fyId,
+      clientIdHint: cfg.clientIdMasked || cfg.serverFyersClientIdHint,
+      redirectUri: cfg.redirectUri,
+      lastTickAt: cfg.lastTickAt,
+      feedMode: cfg.feedMode === 'FYERS_1S' ? 'FYERS_1S' : 'YAHOO_FALLBACK',
+    });
+  });
+
+  app.get('/api/fyers/auth/url', (req, res) => {
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const userRecord = getUserBrokerVault().getUserBroker(user.id);
+    const serverCreds = getFyersCredentials();
+    const creds =
+      userRecord?.broker === 'FYERS' && userRecord.clientId && userRecord.secretKey
+        ? { clientId: userRecord.clientId, secretKey: userRecord.secretKey }
+        : serverCreds;
+
+    if (!creds) {
+      res.status(400).json({
+        error: 'Save your Fyers App ID and Secret Key in Broker Setup first.',
+        redirectUri: getFyersRedirectUri(),
+      });
+      return;
+    }
+
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    const openerOrigin = allowedOrigins.has(reqOrigin) ? reqOrigin : getExpectedAppOrigin();
+    const redirectUri = getFyersRedirectUri();
+    const { state, nonce } = createFyersOAuthState({
+      openerOrigin,
+      redirectUri,
+      userId: user.id,
+      broker: 'FYERS',
+      clientId: creds.clientId,
+      secretKey: creds.secretKey,
+    });
+
+    res.cookie(FYERS_STATE_COOKIE_NAME, nonce, {
+      ...FYERS_STATE_COOKIE_OPTIONS,
+      maxAge: 10 * 60 * 1000,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      url: buildFyersAuthorizeUrl({
+        clientId: creds.clientId,
+        redirectUri,
+        state,
+      }),
+      redirectUri,
+    });
+  });
+
+  app.post('/api/fyers/disconnect', (req, res) => {
+    const reqOrigin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+    if (reqOrigin && !allowedOrigins.has(reqOrigin)) {
+      res.status(403).json({ error: 'Forbidden origin' });
+      return;
+    }
+    const user = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser!;
+    const vault = getUserBrokerVault();
+    if (vault.getUserBroker(user.id)) {
+      vault.clearUserToken(user.id);
+    } else {
+      clearFyersSession();
+    }
+    fyersStream.disconnect();
+    candleCache.clear();
+    cachedOverview = null;
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
   // Live NSE Market Overview (51 F&O instruments + sectoral indices)
   app.get('/api/market/overview', async (req, res) => {
     try {
@@ -1473,7 +2098,11 @@ async function startServer() {
       return;
     }
 
-    const cacheKey = `${meta.symbol}:${interval}`;
+    const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+    const hasUserBroker = Boolean(
+      reqUser && getUserBrokerVault().getUserBroker(reqUser.id)?.accessToken
+    );
+    const cacheKey = `${hasUserBroker && reqUser ? reqUser.id : 'shared'}:${meta.symbol}:${interval}`;
     const cached = candleCache.get(cacheKey);
     const force = req.query.refresh === '1';
     if (!force && cached && cached.expiresAt > Date.now()) {
@@ -1482,13 +2111,19 @@ async function startServer() {
     }
 
     const range = INTERVAL_DEFAULT_RANGE[interval] ?? '2y';
-    const live = await fetchYahooCandles(meta.yahooSymbol, range, interval);
+    const live = await fetchLiveNseCandlesWithFailover(
+      meta.symbol,
+      meta.yahooSymbol,
+      range,
+      interval,
+      reqUser?.id
+    );
     if (live) {
       const payload = {
         symbol: meta.symbol,
         interval,
-        source: 'NSE_YAHOO_LIVE',
-        candles: live,
+        source: live.source,
+        candles: live.candles,
         meta: {
           name: meta.name,
           sector: meta.sector,
@@ -1565,13 +2200,19 @@ async function startServer() {
       };
     }> = [];
 
+    const reqUser = (req as typeof req & { marketLabUser?: MarketLabUser }).marketLabUser;
+    const hasUserBroker = Boolean(
+      reqUser && getUserBrokerVault().getUserBroker(reqUser.id)?.accessToken
+    );
+    const cachePrefix = hasUserBroker && reqUser ? reqUser.id : 'shared';
+
     for (let i = 0; i < uniqueSymbols.length; i += 8) {
       const slice = uniqueSymbols.slice(i, i + 8);
       await Promise.allSettled(
         slice.map(async (sym) => {
           const meta = await resolveAnyNseInstrument(sym);
           if (!meta) return;
-          const cacheKey = `${meta.symbol}:${interval}`;
+          const cacheKey = `${cachePrefix}:${meta.symbol}:${interval}`;
           const cached = candleCache.get(cacheKey);
           if (cached && cached.expiresAt > Date.now() && cached.payload.candles.length >= 30) {
             items.push({
@@ -1588,13 +2229,19 @@ async function startServer() {
             });
             return;
           }
-          const live = await fetchYahooCandles(meta.yahooSymbol, range, interval);
-          if (live && live.length >= 30) {
+          const live = await fetchLiveNseCandlesWithFailover(
+            meta.symbol,
+            meta.yahooSymbol,
+            range,
+            interval,
+            reqUser?.id
+          );
+          if (live && live.candles.length >= 20) {
             const payload = {
               symbol: meta.symbol,
               interval,
-              source: 'NSE_YAHOO_LIVE',
-              candles: live,
+              source: live.source,
+              candles: live.candles,
               meta: {
                 name: meta.name,
                 sector: meta.sector,
@@ -1607,7 +2254,7 @@ async function startServer() {
             items.push({
               symbol: meta.symbol,
               source: payload.source,
-              candles: live,
+              candles: live.candles,
               meta: payload.meta,
             });
           }

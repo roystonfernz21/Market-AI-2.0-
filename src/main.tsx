@@ -1,8 +1,11 @@
 import { createRoot } from 'react-dom/client';
+import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import LoginGate from './LoginGate.tsx';
 import { getActiveUserNamespace } from './engine/api';
 import './index.css';
+
+registerSW({ immediate: true });
 
 // Keep each account's existing browser-persisted workspace isolated.
 const storage = Storage.prototype;

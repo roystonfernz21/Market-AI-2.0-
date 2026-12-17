@@ -9,6 +9,7 @@ import React, {
 } from 'react';
 import { LockKeyhole, ShieldCheck } from 'lucide-react';
 import { apiUrl, clearAuthSession, setAuthSession } from './engine/api';
+import { PWAInstallButton } from './components/PWAInstallButton';
 
 export type AuthUser = { id: string; role: 'user' | 'admin' };
 
@@ -136,7 +137,10 @@ export default function LoginGate({ children }: { children: ReactNode }) {
   }
 
   return (
-    <main className="min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
+    <main className="relative min-h-screen bg-[#070B12] text-white flex items-center justify-center px-4 py-10">
+      <div className="fixed top-4 right-4 z-30">
+        <PWAInstallButton />
+      </div>
       <div className="w-full max-w-md">
         <div className="mb-7 text-center">
           <div className="mx-auto mb-5 w-full max-w-[340px]">

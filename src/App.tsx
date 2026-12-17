@@ -1,5 +1,8 @@
 import { apiFetch, apiUrl, marketWebSocketUrl } from './engine/api';
 import { useAuth } from './LoginGate';
+import { BrokerConnectControl, UserBrokerConfigPayload } from './components/BrokerConnectControl';
+import { PWAInstallButton } from './components/PWAInstallButton';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
@@ -214,6 +217,7 @@ export default function App() {
   const dynamicInstrumentsRef = useRef<Record<string, OhlcBar[]>>({});
   const hydratedSavedCustomRef = useRef(false);
   const [liveQuotes, setLiveQuotes] = useState<Record<string, LiveQuoteTick>>({});
+  const [brokerStatus, setBrokerStatus] = useState<UserBrokerConfigPayload | null>(null);
   const [lastTickMs, setLastTickMs] = useState<number | null>(null);
   const [streamPaused, setStreamPaused] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -2109,8 +2113,18 @@ export default function App() {
           {!sidebarFolded && (
             <div className="text-[11px] text-[#64748B] font-mono tabular-nums space-y-0.5 pt-1 border-t border-[#1E293B]/70">
               <div className="text-[#94A3B8]">
-                {marketData?.source === 'NSE_YAHOO_LIVE' ? 'Live NSE Feed' : 'NSE Cached Feed'} ·{' '}
-                {NSE_FO_UNIVERSE.length + dynamicMetasList.length} Active
+                {brokerStatus?.connected
+                  ? brokerStatus.broker === 'UPSTOX'
+                    ? 'Upstox Live'
+                    : brokerStatus.broker === 'ANGEL_ONE'
+                      ? 'Angel One Live'
+                      : brokerStatus.broker === 'DHAN'
+                        ? 'DhanHQ Live'
+                        : 'Fyers 1s Live'
+                  : marketData?.source === 'NSE_YAHOO_LIVE'
+                    ? 'Live NSE Feed'
+                    : 'NSE Cached Feed'}{' '}
+                · {NSE_FO_UNIVERSE.length + dynamicMetasList.length} Active
                 {linkedNseUniverse
                   ? ` / ${linkedNseUniverse.totalCount.toLocaleString('en-IN')} NSE`
                   : ''}
@@ -2189,6 +2203,7 @@ export default function App() {
                   </button>
                 </div>
               </div>
+              <PWAInstallButton className="w-full justify-center" />
               {user && (
                 <button
                   type="button"
@@ -2428,7 +2443,15 @@ export default function App() {
             )}
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+            <BrokerConnectControl
+              userId={user?.id ?? 'trader'}
+              onStatusChange={setBrokerStatus}
+              onConnectedRefresh={() => {
+                void loadMarketData(true);
+              }}
+            />
+            <PWAInstallButton />
             <button
               type="button"
               onClick={() => setStreamPaused((p) => !p)}
@@ -2586,7 +2609,7 @@ export default function App() {
         )}
 
         {/* Main Workspace Viewport */}
-        <main className="flex-1 p-4 sm:p-5 space-y-5 max-w-[1600px] w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-5 pb-24 lg:pb-6 space-y-5 max-w-[1600px] w-full mx-auto">
           {errorMsg && (
             <div
               role="alert"
@@ -3142,6 +3165,43 @@ export default function App() {
             </>
           )}
         </main>
+
+        {/* Mobile Native-Style Bottom Tab Navigation (iOS & Android) */}
+        <nav
+          aria-label="Mobile quick tabs"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-40 bg-[#0F172A]/95 backdrop-blur-md border-t border-[#1E293B] pb-[env(safe-area-inset-bottom)]"
+        >
+          <div className="grid grid-cols-5 h-14">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              const shortLabel =
+                item.id === 'desk'
+                  ? 'Desk'
+                  : item.id === 'rotation'
+                    ? 'Sectors'
+                    : item.id === 'strategies'
+                      ? 'Strategy'
+                      : item.id === 'backtest'
+                        ? 'Backtest'
+                        : 'Portfolio';
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                    active ? 'text-[#38BDF8]' : 'text-[#94A3B8] hover:text-white'
+                  }`}
+                >
+                  <span className={active ? 'text-[#38BDF8]' : 'text-[#94A3B8]'}>{item.icon}</span>
+                  <span className="leading-none truncate max-w-full px-0.5">{shortLabel}</span>
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <OfflineIndicator />
       </div>
     </div>
   );
